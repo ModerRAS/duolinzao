@@ -13,9 +13,7 @@
 ```mermaid
 flowchart LR
   subgraph 配置
-    CFG["config.toml<br/>default_breakfast/lunch/dinner<br/>lock_lead_minutes"] --> SEED["首次启动播种"]
-    SEED --> SET[("app_setting<br/>serve_* / lock_lead_minutes")]
-    SET --> DEF["全局默认策略"]
+    CFG["config.toml<br/>breakfast_after/lunch_after/dinner_after<br/>lock_lead_minutes"] --> DEF["全局默认策略"]
     CAN["canteen<br/>breakfast_at/lunch_at/dinner_at<br/>lock_lead_minutes"] --> RES["策略解析 COALESCE(逐字段)"]
     DEF --> RES
   end
@@ -25,7 +23,7 @@ flowchart LR
   MEAL --> LOCK[("meal_order.locked_at<br/>（唯一的落锁凭据）")]
 ```
 
-策略解析一次请求做一次：读 `app_setting` 四个键 + 本次涉及的食堂行，逐字段 `COALESCE` 成 `MealPolicy`。食堂数 ≤10，不做缓存；真要缓存也必须带失效，先不引入。
+策略解析一次请求做一次：全局默认直接取 `AppConfig`，食堂覆盖读 `canteen` 的四列，逐字段 `COALESCE` 成 `MealPolicy`（`ops::policy::load` 一次读回全部食堂，≤10 行）。不做缓存；真要缓存也必须带失效，先不引入。
 
 ## 数据
 
@@ -42,7 +40,7 @@ ALTER TABLE canteen
 DROP TABLE IF EXISTS meal_day_lock;
 ```
 
-全局默认放在 `app_setting`（与 `mean_threshold` / `min_samples` 同表同存取方式）：键为 `serve_breakfast`、`serve_lunch`、`serve_dinner`（值 `"07:30"` 这样的字符串）与 `lock_lead_minutes`（整数）。播种在 `session::bootstrap` 之后、首次请求之前，用 `INSERT … ON CONFLICT (key) DO NOTHING`。
+全局默认就是 `config.toml` 的 `[schedule]`：三项开饭时刻（沿用原字段名 `*_after`，语义已改为开饭时刻）加 `lock_lead_minutes`（必填，0–10080 分钟）。不写 `app_setting`，也不做运行时「全局默认」页——总管理要改默认就改配置重发，食堂的差异用覆盖列表达。
 
 **为什么不建新表**：餐次固定三个，行表要多 3 倍行数与 join；**为什么不保留 `meal_day_lock`**：它从来不读、不在导出清单里，「已锁不可逆」由逐行的 `meal_order.locked_at` 保证。
 
@@ -119,8 +117,6 @@ UPDATE meal_order o
 | --- | --- | --- | --- |
 | GET | `/api/canteens/:id/meal-policy` | `menu.read` / `menu.write` / `optimizer.read` / `meal.admin_override` 任一 + 范围 | 本食堂自身值与生效值 |
 | PUT | `/api/canteens/:id/meal-policy` | `menu.write` + 范围 | 支持 `?dry_run=1` |
-| GET | `/api/admin/settings/meal-policy` | `system.super` | 全局默认 + 继承该默认的食堂数 |
-| PUT | `/api/admin/settings/meal-policy` | `system.super` | 四项必须齐全 |
 | GET | `/api/me/meal-policy?start=&end=` | `meal.self_read` | 本人已绑定食堂在区间内的逐餐可报状态 |
 
 `GET /api/canteens/:id/meal-policy` 响应：

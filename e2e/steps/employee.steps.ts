@@ -340,11 +340,13 @@ Then("可切换已绑定食堂", async ({ page }) => {
 });
 
 Then("看到跨食堂按所选食堂生效的提示", async ({ page }) => {
-  await expect(page.getByText("跨食堂按当前选中的食堂生效。锁定时间一到，次日三餐一起锁定。")).toBeVisible();
+  await expect(
+    page.getByText("跨食堂按当前选中的食堂生效。每餐按该食堂的开饭时间提前锁定，早中晚各自判定。"),
+  ).toBeVisible();
 });
 
 Then("看到次日三餐锁定相关提示", async ({ page }) => {
-  await expect(page.getByText("锁定时间一到，次日三餐一起锁定。")).toBeVisible();
+  await expect(page.getByText("每餐按该食堂的开饭时间提前锁定，早中晚各自判定。")).toBeVisible();
 });
 
 When("将某一餐设为报餐", async ({ page }) => {
