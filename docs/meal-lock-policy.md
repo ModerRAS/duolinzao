@@ -11,6 +11,8 @@
 > 状态：**待评审**（本文只是方案，尚未实现）。
 > 落地后需同步：[docs/requirements-phase1.md](requirements-phase1.md) §4.3、[specs/phase1/design.md](../specs/phase1/design.md) §5/§6、[AGENTS.md](../AGENTS.md) 的「截止」一行，以及 `docs/diagrams/` 下 4 张图。
 
+> **实现状态（2026-12-01）**：已实现并进入 PR #58，CI 全绿。与草案的差异见 `specs/meal-policy/design.md` 顶部：全局默认留在 config（不落 `app_setting`）、不新增落锁表（直接 DROP `meal_day_lock`）、评分窗跟着开饭时刻走。部署默认提前量 240 分钟（4 小时）。旧配置里的 `lock_time` 仍被接受：服务端按早餐开饭时刻换算一次并告警，升级当次不必改挂载配置。
+
 ## 0. 一句话结论
 
 把「全局一个截止钟点、前一天 09:00 一次锁三餐」改成「**每个食堂给三餐各设开饭时刻 + 提前多少分钟锁**」，判定键从「日期」升级为「**(食堂, 日期, 餐次)**」，员工端按餐显示截止时刻；总管理保留一套全局默认值给未设的食堂兜底。

@@ -22,6 +22,8 @@ password = ""
 from = ""
 
 [schedule]
+# 报餐锁定的提前量（分钟）：锁定时刻 = 该餐开饭时刻 − 这个值。
+# 兼容：只写已废弃的 lock_time 也能启动，服务端会按早餐开饭时刻换算一次并告警。
 lock_lead_minutes = "REPLACE_ME"
 breakfast_after = "REPLACE_ME"
 lunch_after = "REPLACE_ME"

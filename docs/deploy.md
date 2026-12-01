@@ -111,6 +111,14 @@ deploy job 条件：主仓 + `refs/heads/master` + `push` 事件。fork 的 mast
 4. runner `curl https://域名/healthz` 重试 5 分钟。
 5. `docker image prune -f` 清旧镜像。
 
+### 3.1 配置项改名（2026-12 报餐截止）
+
+`schedule.lock_time` 换成 `lock_lead_minutes`（分钟）。为了升级当次不改挂载配置也能起来：
+
+- 新代码：没有 `lock_lead_minutes` 时会读旧 `lock_time`，按「早餐开饭时刻」换算成单值（正好让早餐保持旧锁定时刻，午饭晚饭只会更宽松），并按 `warn` 记一条日志；
+- 过渡期**两个键都写**最稳：新代码优先用 `lock_lead_minutes`，回滚到旧镜像时旧代码还能读到 `lock_time`；
+- 只写新键也可以，但那时旧镜像起来会直接报缺 `schedule.lock_time`（这是旧代码的规则，不是新代码加的）。
+
 ## 4. 回滚
 
 - 自动：更新失败 Swarm 按 `update_config.failure_action: rollback` 回滚到上一版（`rollback_config` 已配）。

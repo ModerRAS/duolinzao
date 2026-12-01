@@ -2,7 +2,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use chrono::NaiveTime;
+use chrono::{NaiveTime, Timelike};
 use toml::Value;
 
 use crate::crypto::decode_local_key;
@@ -45,6 +45,8 @@ pub struct AppConfig {
     pub smtp_from: String,
     /// 报餐锁定的提前量（分钟）：锁定时刻 = 该餐开饭时刻 − 这个值。
     pub lock_lead_minutes: i64,
+    /// 这个提前量是从已废弃的 `schedule.lock_time` 换算来的，启动时要告警一次。
+    pub lock_lead_from_legacy: bool,
     pub breakfast_after: NaiveTime,
     pub lunch_after: NaiveTime,
     pub dinner_after: NaiveTime,
@@ -124,18 +126,6 @@ impl AppConfig {
             Some(raw) => EmailDelivery::parse(&raw)?,
         };
 
-        let lock_lead_minutes = req_i64(
-            schedule,
-            "schedule.lock_lead_minutes",
-            "lock_lead_minutes",
-            &mut missing,
-        );
-        if let Some(value) = lock_lead_minutes {
-            // 0 = 开饭即锁；上限 10080 分钟（7 天）跟着 14 天生成窗走。
-            if !(0..=10080).contains(&value) {
-                missing.push("schedule.lock_lead_minutes".into());
-            }
-        }
         let breakfast_after = req_time(
             schedule,
             "schedule.breakfast_after",
@@ -154,6 +144,28 @@ impl AppConfig {
             "dinner_after",
             &mut missing,
         );
+        // 提前量：新键优先。只写了已废弃的 `lock_time` 时按早餐开饭时刻换算成单值
+        // （正好让早餐保持和旧规则同一锁定时刻，午饭晚饭只会更宽松），
+        // 于是一次升级不改配置也能起来；换算 = 1440 + 早餐分钟 − 旧钟点分钟。
+        let mut lock_lead_from_legacy = false;
+        let lock_lead_minutes = match optional_i64(schedule, "lock_lead_minutes") {
+            Some(value) => Some(value),
+            None => optional_time(schedule, "lock_time").and_then(|legacy| {
+                let serve = breakfast_after?;
+                lock_lead_from_legacy = true;
+                let serve_minutes = i64::from(serve.hour()) * 60 + i64::from(serve.minute());
+                let legacy_minutes = i64::from(legacy.hour()) * 60 + i64::from(legacy.minute());
+                Some(1440 + serve_minutes - legacy_minutes)
+            }),
+        };
+        // 0 = 开饭即锁；上限 10080 分钟（7 天）跟着 14 天生成窗走。
+        let lock_lead_minutes = match lock_lead_minutes {
+            Some(value) if (0..=10080).contains(&value) => Some(value),
+            _ => {
+                missing.push("schedule.lock_lead_minutes".into());
+                None
+            }
+        };
         let mean_threshold = req_f64(
             score_alert,
             "score_alert.mean_threshold",
@@ -243,6 +255,8 @@ impl AppConfig {
             smtp_password,
             smtp_from,
             lock_lead_minutes: lock_lead_minutes.unwrap(),
+            lock_lead_from_legacy,
+
             breakfast_after: breakfast_after.unwrap(),
             lunch_after: lunch_after.unwrap(),
             dinner_after: dinner_after.unwrap(),
@@ -399,6 +413,24 @@ fn req_string(
             missing.push(label.into());
             None
         }
+    }
+}
+
+/// 可缺省的钟点：不存在或格式不对都返回 None，不写 missing（用于旧键兼容）。
+fn optional_time(table: Option<&toml::map::Map<String, Value>>, key: &str) -> Option<NaiveTime> {
+    let raw = optional_string(table, key)?;
+    NaiveTime::parse_from_str(&raw, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(&raw, "%H:%M:%S"))
+        .ok()
+}
+
+/// 可缺省的整数，不写 missing。
+fn optional_i64(table: Option<&toml::map::Map<String, Value>>, key: &str) -> Option<i64> {
+    let table = table?;
+    match table.get(key) {
+        Some(Value::Integer(value)) if *value >= 0 => Some(*value),
+        Some(Value::String(value)) if !is_placeholder(value) => value.trim().parse::<i64>().ok(),
+        _ => None,
     }
 }
 
@@ -566,6 +598,27 @@ mod tests {
         assert!(err.contains("score_alert.min_samples"), "{err}");
         assert!(err.contains("dish_image.max_bytes"), "{err}");
         assert!(err.contains("crypto.local_key"), "{err}");
+    }
+
+    #[test]
+    fn legacy_lock_time_still_starts() {
+        // 升级当次只改了镜像、没改挂载的 config：旧的 lock_time 仍要能起来。
+        let raw = example_config().replace("lock_lead_minutes = \"720\"", "lock_time = \"09:00\"");
+        let config = AppConfig::parse(&raw).expect("旧键应能换算");
+        // 早餐 08:30 与旧钟点 09:00：1440 + 510 − 540 = 1410 分钟（23.5 小时）
+        assert_eq!(config.lock_lead_minutes, 1410);
+        assert!(config.lock_lead_from_legacy);
+    }
+
+    #[test]
+    fn new_lead_wins_over_legacy() {
+        let raw = example_config().replace(
+            "lock_lead_minutes = \"720\"",
+            "lock_time = \"09:00\"\nlock_lead_minutes = \"240\"",
+        );
+        let config = AppConfig::parse(&raw).expect("新键优先");
+        assert_eq!(config.lock_lead_minutes, 240);
+        assert!(!config.lock_lead_from_legacy);
     }
 
     #[test]
