@@ -23,7 +23,7 @@ username = ""
 from = ""
 
 [schedule]
-lock_lead_minutes = 720
+lock_lead_minutes = 240
 breakfast_after = "09:30"
 lunch_after = "13:30"
 dinner_after = "19:30"
