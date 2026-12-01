@@ -54,6 +54,23 @@ jobs:
       - name: cargo test
         run: cargo test
 
+  web:
+    name: 前端检查（类型检查 + 文案 + 构建）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 安装依赖
+        run: cd web && npm ci
+      - name: 类型检查 + 构建
+        run: cd web && npm run build
+      - name: 文案检查（禁用词）
+        run: node web/scripts/check-ui.mjs
+
   e2e:
     name: 浏览器测试（Playwright + Postgres + app）
     runs-on: ubuntu-latest

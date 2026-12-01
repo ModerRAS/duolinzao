@@ -2,7 +2,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use chrono::NaiveTime;
+use chrono::{NaiveTime, Timelike};
 use toml::Value;
 
 use crate::crypto::decode_local_key;
@@ -43,7 +43,10 @@ pub struct AppConfig {
     pub smtp_username: String,
     pub smtp_password: String,
     pub smtp_from: String,
-    pub lock_time: NaiveTime,
+    /// 报餐锁定的提前量（分钟）：锁定时刻 = 该餐开饭时刻 − 这个值。
+    pub lock_lead_minutes: i64,
+    /// 这个提前量是从已废弃的 `schedule.lock_time` 换算来的，启动时要告警一次。
+    pub lock_lead_from_legacy: bool,
     pub breakfast_after: NaiveTime,
     pub lunch_after: NaiveTime,
     pub dinner_after: NaiveTime,
@@ -81,10 +84,7 @@ impl AppConfig {
 
     /// 生产入口：TOML 先行，敏感与域名类字段可用 `DLZ_*` 环境变量覆盖，
     /// 密钥优先读 `*_FILE`（docker secret 挂载，如 /run/secrets/xxx）。
-    pub fn parse_with_env(
-        raw: &str,
-        get: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Self, String> {
+    pub fn parse_with_env(raw: &str, get: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let mut value: Value =
             toml::from_str(raw).map_err(|err| format!("配置不是合法 TOML: {err}"))?;
         apply_env_overrides(&mut value, get)?;
@@ -126,7 +126,6 @@ impl AppConfig {
             Some(raw) => EmailDelivery::parse(&raw)?,
         };
 
-        let lock_time = req_time(schedule, "schedule.lock_time", "lock_time", &mut missing);
         let breakfast_after = req_time(
             schedule,
             "schedule.breakfast_after",
@@ -145,6 +144,28 @@ impl AppConfig {
             "dinner_after",
             &mut missing,
         );
+        // 提前量：新键优先。只写了已废弃的 `lock_time` 时按早餐开饭时刻换算成单值
+        // （正好让早餐保持和旧规则同一锁定时刻，午饭晚饭只会更宽松），
+        // 于是一次升级不改配置也能起来；换算 = 1440 + 早餐分钟 − 旧钟点分钟。
+        let mut lock_lead_from_legacy = false;
+        let lock_lead_minutes = match optional_i64(schedule, "lock_lead_minutes") {
+            Some(value) => Some(value),
+            None => optional_time(schedule, "lock_time").and_then(|legacy| {
+                let serve = breakfast_after?;
+                lock_lead_from_legacy = true;
+                let serve_minutes = i64::from(serve.hour()) * 60 + i64::from(serve.minute());
+                let legacy_minutes = i64::from(legacy.hour()) * 60 + i64::from(legacy.minute());
+                Some(1440 + serve_minutes - legacy_minutes)
+            }),
+        };
+        // 0 = 开饭即锁；上限 10080 分钟（7 天）跟着 14 天生成窗走。
+        let lock_lead_minutes = match lock_lead_minutes {
+            Some(value) if (0..=10080).contains(&value) => Some(value),
+            _ => {
+                missing.push("schedule.lock_lead_minutes".into());
+                None
+            }
+        };
         let mean_threshold = req_f64(
             score_alert,
             "score_alert.mean_threshold",
@@ -233,7 +254,9 @@ impl AppConfig {
             smtp_username,
             smtp_password,
             smtp_from,
-            lock_time: lock_time.unwrap(),
+            lock_lead_minutes: lock_lead_minutes.unwrap(),
+            lock_lead_from_legacy,
+
             breakfast_after: breakfast_after.unwrap(),
             lunch_after: lunch_after.unwrap(),
             dinner_after: dinner_after.unwrap(),
@@ -306,9 +329,12 @@ fn resolve_secret(
     var: &str,
 ) -> Result<Option<String>, String> {
     let file_key = format!("{var}_FILE");
-    if let Some(path) = get(&file_key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        let content = fs::read_to_string(&path)
-            .map_err(|err| format!("读密钥文件失败 {path}: {err}"))?;
+    if let Some(path) = get(&file_key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let content =
+            fs::read_to_string(&path).map_err(|err| format!("读密钥文件失败 {path}: {err}"))?;
         let content = content.trim().to_string();
         if content.is_empty() {
             return Err(format!("密钥文件为空 {path}"));
@@ -387,6 +413,24 @@ fn req_string(
             missing.push(label.into());
             None
         }
+    }
+}
+
+/// 可缺省的钟点：不存在或格式不对都返回 None，不写 missing（用于旧键兼容）。
+fn optional_time(table: Option<&toml::map::Map<String, Value>>, key: &str) -> Option<NaiveTime> {
+    let raw = optional_string(table, key)?;
+    NaiveTime::parse_from_str(&raw, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(&raw, "%H:%M:%S"))
+        .ok()
+}
+
+/// 可缺省的整数，不写 missing。
+fn optional_i64(table: Option<&toml::map::Map<String, Value>>, key: &str) -> Option<i64> {
+    let table = table?;
+    match table.get(key) {
+        Some(Value::Integer(value)) if *value >= 0 => Some(*value),
+        Some(Value::String(value)) if !is_placeholder(value) => value.trim().parse::<i64>().ok(),
+        _ => None,
     }
 }
 
@@ -504,7 +548,7 @@ password = ""
 from = "noreply@example.com"
 
 [schedule]
-lock_time = "{lock}"
+lock_lead_minutes = "{lead}"
 breakfast_after = "{breakfast}"
 lunch_after = "{lunch}"
 dinner_after = "{dinner}"
@@ -529,7 +573,7 @@ trust_proxy = false
 url = "postgres://ubuntu@localhost/duolinzao_test"
 "#,
         email = "false",
-        lock = "15:04",
+        lead = "720",
         breakfast = "08:30",
         lunch = "12:30",
         dinner = "18:30",
@@ -549,11 +593,32 @@ mod tests {
     fn example_file_refuses_to_start() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.toml");
         let err = AppConfig::load_path(path).expect_err("placeholder config must fail");
-        assert!(err.contains("schedule.lock_time"), "{err}");
+        assert!(err.contains("schedule.lock_lead_minutes"), "{err}");
         assert!(err.contains("score_alert.mean_threshold"), "{err}");
         assert!(err.contains("score_alert.min_samples"), "{err}");
         assert!(err.contains("dish_image.max_bytes"), "{err}");
         assert!(err.contains("crypto.local_key"), "{err}");
+    }
+
+    #[test]
+    fn legacy_lock_time_still_starts() {
+        // 升级当次只改了镜像、没改挂载的 config：旧的 lock_time 仍要能起来。
+        let raw = example_config().replace("lock_lead_minutes = \"720\"", "lock_time = \"09:00\"");
+        let config = AppConfig::parse(&raw).expect("旧键应能换算");
+        // 早餐 08:30 与旧钟点 09:00：1440 + 510 − 540 = 1410 分钟（23.5 小时）
+        assert_eq!(config.lock_lead_minutes, 1410);
+        assert!(config.lock_lead_from_legacy);
+    }
+
+    #[test]
+    fn new_lead_wins_over_legacy() {
+        let raw = example_config().replace(
+            "lock_lead_minutes = \"720\"",
+            "lock_time = \"09:00\"\nlock_lead_minutes = \"240\"",
+        );
+        let config = AppConfig::parse(&raw).expect("新键优先");
+        assert_eq!(config.lock_lead_minutes, 240);
+        assert!(!config.lock_lead_from_legacy);
     }
 
     #[test]
@@ -563,7 +628,7 @@ mod tests {
         raw = raw.replace("from = \"noreply@example.com\"", "from = \"\"");
         let config = AppConfig::parse(&raw).expect("email off");
         assert!(!config.email_enabled);
-        assert_eq!(config.lock_time.to_string(), "15:04:00");
+        assert_eq!(config.lock_lead_minutes, 720);
     }
 
     #[test]
@@ -585,19 +650,15 @@ mod tests {
         let config = AppConfig::parse(&raw).expect("显式 admin_bind");
         assert_eq!(config.admin_bind.to_string(), "127.0.0.1:8190");
         let env = env_map(&[("DLZ_ADMIN_BIND", " 127.0.0.1:8191 ")]);
-        let config =
-            AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned())
-                .expect("env 覆盖");
+        let config = AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned())
+            .expect("env 覆盖");
         assert_eq!(config.admin_bind.to_string(), "127.0.0.1:8191");
     }
 
     #[test]
     fn app_dir_defaults_to_static_subdir_and_env_overrides() {
         // 缺省：未配 app_dir 时回退 {static_dir}/app（生产行为不变）。
-        let raw = example_config().replace(
-            "[server]",
-            "[server]\nstatic_dir = \"/app/static\"",
-        );
+        let raw = example_config().replace("[server]", "[server]\nstatic_dir = \"/app/static\"");
         let config = AppConfig::parse(&raw).expect("缺省 app_dir");
         assert_eq!(config.app_dir, None);
         assert_eq!(
@@ -616,9 +677,8 @@ mod tests {
         );
         // DLZ_APP_DIR 环境覆盖（staging 经 stack 注入）。
         let env = env_map(&[("DLZ_APP_DIR", " /srv/app-dir ")]);
-        let config =
-            AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned())
-                .expect("env 覆盖");
+        let config = AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned())
+            .expect("env 覆盖");
         assert_eq!(config.app_dir.as_deref(), Some("/srv/app-dir"));
         assert_eq!(config.resolved_app_dir().as_deref(), Some("/srv/app-dir"));
         // 都没配：无目录（路由返回 404）。
@@ -638,13 +698,11 @@ mod tests {
         // DLZ_APK_AUTO_SIGN 环境覆盖（字符串也要能解析，这是 env 覆盖的统一形态）。
         let env = env_map(&[("DLZ_APK_AUTO_SIGN", " false ")]);
         let config =
-            AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned())
-                .expect("env 关");
+            AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned()).expect("env 关");
         assert!(!config.apk_auto_sign);
         let env = env_map(&[("DLZ_APK_AUTO_SIGN", "true")]);
         let config =
-            AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned())
-                .expect("env 开");
+            AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned()).expect("env 开");
         assert!(config.apk_auto_sign);
     }
 
@@ -681,9 +739,8 @@ mod tests {
         assert!(err.contains("email.delivery"), "{err}");
         // DLZ_EMAIL_DELIVERY 环境覆盖（staging 由 stack 注入 log）。
         let env = env_map(&[("DLZ_EMAIL_DELIVERY", " log ")]);
-        let config =
-            AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned())
-                .expect("env 覆盖");
+        let config = AppConfig::parse_with_env(&example_config(), &|k| env.get(k).cloned())
+            .expect("env 覆盖");
         assert_eq!(config.email_delivery, EmailDelivery::Log);
     }
 
@@ -698,16 +755,21 @@ mod tests {
     fn env_overrides_sensitive_fields() {
         // TOML 留占位，环境变量注入真实值（含前后空白应被裁掉）。
         let raw = example_config()
-            .replace("url = \"postgres://ubuntu@localhost/duolinzao_test\"", "url = \"REPLACE_ME\"")
-            .replace("password = \"root-password-1\"", "password = \"REPLACE_ME\"");
+            .replace(
+                "url = \"postgres://ubuntu@localhost/duolinzao_test\"",
+                "url = \"REPLACE_ME\"",
+            )
+            .replace(
+                "password = \"root-password-1\"",
+                "password = \"REPLACE_ME\"",
+            );
         let env = env_map(&[
             ("DLZ_DATABASE_URL", "  postgres://u:p@db:5432/x  "),
             ("DLZ_SUPER_PASSWORD", "s3cret-pass"),
             ("DLZ_WEBAUTHN_RP_ID", "duolinzao.example.com"),
             ("DLZ_WEBAUTHN_ORIGIN", "https://duolinzao.example.com"),
         ]);
-        let config =
-            AppConfig::parse_with_env(&raw, &|k| env.get(k).cloned()).expect("env 覆盖");
+        let config = AppConfig::parse_with_env(&raw, &|k| env.get(k).cloned()).expect("env 覆盖");
         assert_eq!(config.database_url, "postgres://u:p@db:5432/x");
         assert_eq!(config.super_password, "s3cret-pass");
         assert_eq!(config.webauthn_rp_id, "duolinzao.example.com");
@@ -727,7 +789,10 @@ mod tests {
         let env = env_map(&[
             ("DLZ_DATABASE_URL", "postgres://u:p@db:5432/x"),
             ("DLZ_SUPER_PASSWORD", "prod-pass-1"),
-            ("DLZ_LOCAL_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="),
+            (
+                "DLZ_LOCAL_KEY",
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            ),
             ("DLZ_WEBAUTHN_RP_ID", "duolinzao.example.com"),
             ("DLZ_WEBAUTHN_ORIGIN", "https://duolinzao.example.com"),
         ]);
@@ -747,7 +812,10 @@ mod tests {
         let env = env_map(&[
             ("DLZ_DATABASE_URL", "postgres://u:p@db:5432/x"),
             ("DLZ_SUPER_PASSWORD", "stg-pass-1"),
-            ("DLZ_LOCAL_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="),
+            (
+                "DLZ_LOCAL_KEY",
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            ),
             ("DLZ_WEBAUTHN_RP_ID", "staging.example.com"),
             ("DLZ_WEBAUTHN_ORIGIN", "https://staging.example.com"),
         ]);
@@ -773,13 +841,12 @@ mod tests {
             ("DLZ_DATABASE_URL_FILE", secret.to_str().unwrap()),
             ("DLZ_DATABASE_URL", "postgres://u:envpw@db:5432/x"),
         ]);
-        let config =
-            AppConfig::parse_with_env(&raw, &|k| env.get(k).cloned()).expect("file 优先");
+        let config = AppConfig::parse_with_env(&raw, &|k| env.get(k).cloned()).expect("file 优先");
         assert_eq!(config.database_url, "postgres://u:filepw@db:5432/x");
         // 指向不存在的文件：直接报错，不回退、不起库。
         let env = env_map(&[("DLZ_DATABASE_URL_FILE", "/no/such/secret")]);
-        let err = AppConfig::parse_with_env(&raw, &|k| env.get(k).cloned())
-            .expect_err("缺文件必须报错");
+        let err =
+            AppConfig::parse_with_env(&raw, &|k| env.get(k).cloned()).expect_err("缺文件必须报错");
         assert!(err.contains("读密钥文件失败"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }

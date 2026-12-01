@@ -18,6 +18,7 @@ import ExportPage from "./pages/ExportPage.vue";
 import InvitePage from "./pages/InvitePage.vue";
 import LlmPage from "./pages/LlmPage.vue";
 import LoginPage from "./pages/LoginPage.vue";
+import MealPolicyPage from "./pages/MealPolicyPage.vue";
 import MenuPage from "./pages/MenuPage.vue";
 import OptimizePage from "./pages/OptimizePage.vue";
 import OverridePage from "./pages/OverridePage.vue";
@@ -31,6 +32,7 @@ import { loadVersion, versionFooter } from "./version";
 // 页面清单是唯一事实源：type Page 由 ALL_PAGES 推导，避免手工维护两份。
 const ALL_PAGES = [
   "overview",
+  "mealPolicy",
   "menu",
   "dishEdit",
   "optimize",
@@ -100,7 +102,7 @@ const isNarrow = useNarrow();
 const portraitEmployee = ref(false);
 const canteens = computed(() => managedCanteens());
 const needsCanteen = computed(() =>
-  ["overview", "menu", "dishEdit", "optimize", "alert", "rating", "comment", "change"].includes(page.value),
+  ["overview", "mealPolicy", "menu", "dishEdit", "optimize", "alert", "rating", "comment", "change"].includes(page.value),
 );
 const unread = computed(() => notes.value.filter((item) => !item.read_at).length);
 
@@ -108,6 +110,7 @@ const nav = computed(() =>
   [
     { group: "食堂运营", key: "overview" as Page, label: "人数总览", icon: "User", show: can("menu.read") || can("optimizer.read") || can("meal.admin_override") || can("system.super") },
     { group: "食堂运营", key: "menu" as Page, label: "菜谱", icon: "Food", show: can("menu.read") },
+    { group: "食堂运营", key: "mealPolicy" as Page, label: "报餐截止", icon: "Timer", show: can("menu.write") },
     { group: "食堂运营", key: "dishEdit" as Page, label: "编辑菜", icon: "EditPen", show: can("menu.write") },
     { group: "食堂运营", key: "optimize" as Page, label: "选菜优化", icon: "MagicStick", show: can("optimizer.read") },
     { group: "食堂运营", key: "alert" as Page, label: "强提醒", icon: "Bell", show: can("menu.write") || can("optimizer.read") || can("system.super") },
@@ -354,6 +357,7 @@ onBeforeUnmount(() => {
       </div>
       <p v-if="needsCanteen && canteens.length === 0" class="muted">当前没有可管理的食堂。</p>
       <OverviewPage v-if="page === 'overview'" />
+      <MealPolicyPage v-else-if="page === 'mealPolicy'" />
       <MenuPage v-else-if="page === 'menu'" @edit="editDish" />
       <DishEditPage v-else-if="page === 'dishEdit'" :dish-id="dishId" @back="open('menu')" />
       <OptimizePage v-else-if="page === 'optimize'" />

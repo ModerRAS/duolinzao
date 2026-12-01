@@ -6,7 +6,7 @@ import { auth } from "../session";
 
 const date = ref(shanghaiToday());
 const counts = ref<Record<Slot, number>>({ breakfast: 0, lunch: 0, dinner: 0 });
-const locked = ref(false);
+const slotsLocked = ref<Record<Slot, boolean>>({ breakfast: false, lunch: false, dinner: false });
 
 const cards = computed(() =>
   SLOTS.map((slot) => ({
@@ -21,10 +21,12 @@ const cards = computed(() =>
 
 async function load() {
   if (!auth.canteenId) return;
-  const body = await api<{ locked: boolean; slots: Record<Slot, number> }>(
-    `/api/canteens/${auth.canteenId}/headcount?date=${date.value}`,
-  );
-  locked.value = body.locked;
+  const body = await api<{
+    locked: boolean;
+    slots_locked: Record<Slot, boolean>;
+    slots: Record<Slot, number>;
+  }>(`/api/canteens/${auth.canteenId}/headcount?date=${date.value}`);
+  slotsLocked.value = body.slots_locked ?? { breakfast: false, lunch: false, dinner: false };
   counts.value = body.slots;
 }
 
@@ -36,8 +38,10 @@ watch(() => [auth.canteenId, date.value], load, { immediate: true });
     <h1 class="page-title">就餐人数总览</h1>
     <div class="filters">
       <el-date-picker v-model="date" type="date" value-format="YYYY-MM-DD" placeholder="日期" style="width: 160px" />
-      <div class="lock-pill" :class="{ off: !locked }">
-        <span class="dot" /> {{ locked ? "该日三餐已锁定（一次锁定）" : "该日三餐尚未锁定" }}
+      <div class="lock-pills">
+        <div v-for="meal in cards" :key="meal.slot" class="lock-pill" :class="{ off: !slotsLocked[meal.slot] }">
+          <span class="dot" /> {{ meal.name }}{{ slotsLocked[meal.slot] ? " 已锁" : " 未锁" }}
+        </div>
       </div>
     </div>
     <div class="cards">
@@ -56,15 +60,16 @@ watch(() => [auth.canteenId, date.value], load, { immediate: true });
     </div>
     <div class="hint card">
       <strong>说明</strong>
-      <p>人数为当前选中日期、食堂下的有效报餐人数。锁定按提前一天的配置钟点一次性锁定次日三餐，不按餐次分别锁定。</p>
+      <p>人数为当前选中日期、食堂下的有效报餐人数。每餐按该食堂的开饭时刻提前锁定，早中晚各自判定。</p>
     </div>
   </div>
 </template>
 
 <style scoped>
 .filters { display: flex; gap: 10px; margin-bottom: 16px; align-items: center; flex-wrap: wrap; }
+.lock-pills { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
 .lock-pill {
-  margin-left: auto; display: inline-flex; align-items: center; gap: 8px;
+  display: inline-flex; align-items: center; gap: 8px;
   background: #e8f5ec; color: #246e37; border-radius: 999px; padding: 6px 14px; font-size: 13px; font-weight: 600;
 }
 .lock-pill.off { background: #f3f4f6; color: #4b5563; }

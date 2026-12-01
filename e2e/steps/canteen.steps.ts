@@ -119,7 +119,10 @@ Then("显示该日早、中、晚有效报餐人数", async ({ page }) => {
 });
 
 Then("显示该日三餐是否已锁定", async ({ page }) => {
-  await expect(page.getByText(/该日三餐(已锁定|尚未锁定)/)).toBeVisible();
+  // 锁定按餐判定：三枚徽标各自显示已锁 / 未锁。
+  for (const label of ["早餐", "午餐", "晚餐"]) {
+    await expect(page.getByText(new RegExp(`${label} (已锁|未锁)`)).first()).toBeVisible();
+  }
 });
 
 Then("不展示暗线偏好数值", async ({ page }) => {

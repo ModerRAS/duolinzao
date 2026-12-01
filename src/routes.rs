@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::extract::{ClientIp, CurrentUser, UserAgent};
-use crate::ops::{admin, app_signing, catalog, meal, session};
+use crate::ops::{admin, app_signing, catalog, meal, policy, session};
 use crate::state::AppState;
 
 /// 写操作第二道闸：状态变更方法必须带自定义头，证明是同源 JS 发起。
@@ -110,6 +110,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/dishes/:id/image", get(read_image))
         .route("/api/canteens/:id/headcount", get(headcount))
+        .route(
+            "/api/canteens/:id/meal-policy",
+            get(meal_policy).put(put_meal_policy),
+        )
         .route("/api/canteens/:id/alerts", get(alerts))
         .route("/api/canteens/:id/selection/week", get(selection_week))
         .route("/api/canteens/:id/selection", get(selection_slot))
@@ -146,8 +150,14 @@ pub fn router(state: AppState) -> Router {
         )
         // 应用签名：keystore 只活在数据库（空库可自动生成），由超管上传覆盖；正式签名在服务端完成。
         // 注意：绝不加导出/下载路由（keystore 本体与密码永不经 API 回传）。
-        .route("/api/admin/app-signing", get(get_app_signing).put(put_app_signing))
-        .route("/api/admin/app-signing/generate", post(generate_app_signing))
+        .route(
+            "/api/admin/app-signing",
+            get(get_app_signing).put(put_app_signing),
+        )
+        .route(
+            "/api/admin/app-signing/generate",
+            post(generate_app_signing),
+        )
         .route("/api/admin/app-signing/sign", post(sign_app_release))
         .route("/api/admin/recovery", post(recover))
         .route("/api/admin/accounts", get(accounts))
@@ -1016,6 +1026,25 @@ async fn headcount(
     ))
 }
 
+async fn meal_policy(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(policy::get_canteen_policy(&state, &user, id).await?))
+}
+
+async fn put_meal_policy(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<serde_json::Map<String, Value>>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(
+        policy::put_canteen_policy(&state, &user, id, &body).await?,
+    ))
+}
+
 async fn alerts(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -1220,7 +1249,13 @@ async fn create_invite(
     body: Option<Json<InviteBody>>,
 ) -> Result<impl IntoResponse, AppError> {
     let (max_uses, role, canteen_ids) = body
-        .map(|item| (item.0.max_uses, item.0.role.clone(), item.0.canteen_ids.clone()))
+        .map(|item| {
+            (
+                item.0.max_uses,
+                item.0.role.clone(),
+                item.0.canteen_ids.clone(),
+            )
+        })
         .unwrap_or((None, None, Vec::new()));
     let created = admin::create_invite(&state, &user, max_uses, role, canteen_ids).await?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -1421,19 +1456,28 @@ async fn put_app_signing(
                 )
             }
             Some("keystore_password") => {
-                keystore_password = Some(field.text().await.map_err(|_| {
-                    AppError::bad("signing_field_invalid", "无法读取上传")
-                })?)
+                keystore_password = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|_| AppError::bad("signing_field_invalid", "无法读取上传"))?,
+                )
             }
             Some("key_alias") => {
-                key_alias = Some(field.text().await.map_err(|_| {
-                    AppError::bad("signing_field_invalid", "无法读取上传")
-                })?)
+                key_alias = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|_| AppError::bad("signing_field_invalid", "无法读取上传"))?,
+                )
             }
             Some("key_password") => {
-                key_password = Some(field.text().await.map_err(|_| {
-                    AppError::bad("signing_field_invalid", "无法读取上传")
-                })?)
+                key_password = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|_| AppError::bad("signing_field_invalid", "无法读取上传"))?,
+                )
             }
             _ => {}
         }
@@ -1586,10 +1630,8 @@ mod tests {
     fn build_app(dir: &std::path::Path, build: fn(AppState) -> Router) -> Router {
         // Windows Temp 路径含反斜杠，TOML 基本串会转义失败，统一换成正斜杠（Windows 亦可识别）。
         let dir_str = dir.to_str().unwrap().replace('\\', "/");
-        let cfg = example_config().replace(
-            "[server]",
-            &format!("[server]\nstatic_dir = \"{dir_str}\""),
-        );
+        let cfg =
+            example_config().replace("[server]", &format!("[server]\nstatic_dir = \"{dir_str}\""));
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://duolinzao:duolinzao@127.0.0.1:1/none")
             .expect("lazy pool");
@@ -1634,8 +1676,7 @@ mod tests {
 
         // 未签名（无 certSha256）：200 + application/json + 空数组。
         std::fs::write(base.join("app/version.json"), r#"{"versionCode":3}"#).unwrap();
-        let (status, content_type, bytes) =
-            get(app.clone(), "/.well-known/assetlinks.json").await;
+        let (status, content_type, bytes) = get(app.clone(), "/.well-known/assetlinks.json").await;
         assert_eq!(status, StatusCode::OK, "必须 200");
         assert_eq!(content_type, "application/json", "必须走 JSON 路由");
         assert_eq!(
@@ -1654,7 +1695,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(content_type, "application/json");
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body[0]["target"]["package_name"], "com.duolinzao.app", "{body}");
+        assert_eq!(
+            body[0]["target"]["package_name"], "com.duolinzao.app",
+            "{body}"
+        );
         assert_eq!(
             body[0]["target"]["sha256_cert_fingerprints"][0], "AB:CD:EF",
             "{body}"

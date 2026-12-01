@@ -43,14 +43,21 @@ pub async fn create_canteen(
 }
 
 pub async fn list_canteens(state: &AppState, _user: &CurrentUser) -> Result<Value, AppError> {
-    let rows = sqlx::query("SELECT id, name FROM canteen ORDER BY name")
-        .fetch_all(&state.pool)
-        .await?;
+    let defaults = super::policy::default_policy(state);
+    let rows = sqlx::query(
+        "SELECT id, name, breakfast_at, lunch_at, dinner_at, lock_lead_minutes FROM canteen ORDER BY name",
+    )
+    .fetch_all(&state.pool)
+    .await?;
     Ok(json!({
-        "items": rows.iter().map(|row| json!({
-            "id": row.get::<Uuid, _>("id"),
-            "name": row.get::<String, _>("name"),
-        })).collect::<Vec<_>>()
+        "items": rows.iter().map(|row| {
+            let policy = super::policy::policy_view(row, defaults);
+            json!({
+                "id": row.get::<Uuid, _>("id"),
+                "name": row.get::<String, _>("name"),
+                "meal_policy": policy,
+            })
+        }).collect::<Vec<_>>()
     }))
 }
 
@@ -203,7 +210,9 @@ pub async fn create_invite(
         json!({"max_uses": max_uses, "role": role, "canteen_ids": canteen_ids}),
     )
     .await?;
-    Ok(json!({"id": id, "code": code, "created_at": now, "max_uses": max_uses, "role": role, "canteen_ids": canteen_ids}))
+    Ok(
+        json!({"id": id, "code": code, "created_at": now, "max_uses": max_uses, "role": role, "canteen_ids": canteen_ids}),
+    )
 }
 
 pub async fn update_invite_max_uses(
@@ -651,7 +660,9 @@ pub async fn list_audit(state: &AppState, user: &CurrentUser) -> Result<Value, A
 
 pub async fn export_zip(state: &AppState, user: &CurrentUser) -> Result<Vec<u8>, AppError> {
     let hit = authorize(&user.assignments, Perm::ExportRun, None)?;
-    let canteens = sqlx::query("SELECT id, name, created_at FROM canteen ORDER BY name")
+    let canteens = sqlx::query(
+        "SELECT id, name, created_at, breakfast_at, lunch_at, dinner_at, lock_lead_minutes FROM canteen ORDER BY name",
+    )
         .fetch_all(&state.pool)
         .await?;
     let dishes = sqlx::query(
@@ -707,6 +718,10 @@ pub async fn export_zip(state: &AppState, user: &CurrentUser) -> Result<Vec<u8>,
             .map(|row| json!({
                 "id": row.get::<Uuid, _>("id"),
                 "name": row.get::<String, _>("name"),
+                "breakfast_at": row.get::<Option<chrono::NaiveTime>, _>("breakfast_at"),
+                "lunch_at": row.get::<Option<chrono::NaiveTime>, _>("lunch_at"),
+                "dinner_at": row.get::<Option<chrono::NaiveTime>, _>("dinner_at"),
+                "lock_lead_minutes": row.get::<Option<i32>, _>("lock_lead_minutes"),
             }))
             .collect::<Vec<_>>()),
     )?;

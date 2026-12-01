@@ -7,10 +7,11 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::audit_user;
+use super::policy;
 use crate::crypto::sniff_image;
 use crate::domain::{
-    empty_groups, meal_is_locked, next_slot, push_group, score_window_open, service_started,
-    shanghai_date, tone_from_mean, valid_kind, valid_slot, week_start, KINDS, SLOTS,
+    empty_groups, next_slot, push_group, score_window_open, shanghai_date, tone_from_mean,
+    valid_kind, valid_slot, week_start, KINDS, SLOTS,
 };
 use crate::error::AppError;
 use crate::extract::CurrentUser;
@@ -344,11 +345,13 @@ async fn can_view_image(
     .fetch_all(&state.pool)
     .await?;
     let now = state.clock.now();
+    let policy = policy::load(state)
+        .await?
+        .for_canteen(Some(dish.canteen_id));
     for row in rows {
         let date: NaiveDate = row.get("meal_date");
         let slot: String = row.get("slot");
-        let after = slot_after(state, &slot);
-        if !score_window_open(date, after, now) {
+        if !score_window_open(date, policy.serve_at(&slot), now) {
             continue;
         }
         let picked: bool = sqlx::query_scalar(
@@ -370,14 +373,6 @@ async fn can_view_image(
         }
     }
     Ok(false)
-}
-
-fn slot_after(state: &AppState, slot: &str) -> chrono::NaiveTime {
-    match slot {
-        "breakfast" => state.config.breakfast_after,
-        "lunch" => state.config.lunch_after,
-        _ => state.config.dinner_after,
-    }
 }
 
 #[allow(dead_code)]
@@ -567,11 +562,12 @@ pub async fn selection_slot(
         })
         .collect();
     let (next_date, next_slot_name) = next_slot(date, slot);
+    let policy = policy::load(state).await?.for_canteen(Some(canteen_id));
     Ok(json!({
         "date": date,
         "slot": slot,
         "expected_headcount": people.len(),
-        "frozen": service_started(date, slot_after(state, slot), state.clock.now()),
+        "frozen": policy.service_started(date, slot, state.clock.now()),
         "groups": grouped_candidates(items),
         "next": {"date": next_date, "slot": next_slot_name},
     }))
@@ -614,11 +610,9 @@ pub async fn put_selection(
             ));
         }
     }
-    if service_started(date, slot_after(state, slot), state.clock.now()) {
-        return Err(AppError::bad(
-            "menu_frozen",
-            "这一餐已经开饭，供应不能再改",
-        ));
+    let policy = policy::load(state).await?.for_canteen(Some(canteen_id));
+    if policy.service_started(date, slot, state.clock.now()) {
+        return Err(AppError::bad("menu_frozen", "这一餐已经开饭，供应不能再改"));
     }
     let mut tx = state.pool.begin().await?;
     // 串行同食堂同餐的并发写：全量 DELETE+INSERT 替换必须互斥，否则写写交错变 500 或丢更新。
@@ -704,6 +698,7 @@ pub async fn selection_week(
     .bind(end)
     .fetch_all(&state.pool)
     .await?;
+    let policy = policy::load(state).await?.for_canteen(Some(canteen_id));
     let dish_ids: Vec<Uuid> = picks.iter().map(|row| row.get("id")).collect();
     let diner_ids: Vec<Uuid> = orders.iter().map(|row| row.get("account_id")).collect();
     let pref_rows = if diner_ids.is_empty() || dish_ids.is_empty() {
@@ -770,7 +765,7 @@ pub async fn selection_week(
                 (*slot).to_string(),
                 json!({
                     "expected_headcount": people.len(),
-                    "frozen": service_started(day, slot_after(state, slot), state.clock.now()),
+                    "frozen": policy.service_started(day, slot, state.clock.now()),
                     "groups": grouped_candidates(items),
                 }),
             );
@@ -791,7 +786,7 @@ pub async fn headcount(
         &[Perm::MenuRead, Perm::OptimizerRead, Perm::MealAdminOverride],
         Some(canteen_id),
     )?;
-    crate::ops::meal::persist_lock_if_needed(state, date).await?;
+    crate::ops::meal::persist_locks(state, date).await?;
     let rows = sqlx::query(
         r#"
         SELECT slot, COUNT(*)::bigint AS count
@@ -814,9 +809,19 @@ pub async fn headcount(
             json!(row.get::<i64, _>("count")),
         );
     }
+    let now = state.clock.now();
+    let policy = policy::load(state).await?.for_canteen(Some(canteen_id));
+    let mut slots_locked = serde_json::Map::new();
+    for slot in SLOTS {
+        slots_locked.insert(
+            (*slot).to_string(),
+            json!(policy.is_locked(date, slot, now)),
+        );
+    }
     Ok(json!({
         "date": date,
-        "locked": meal_is_locked(date, state.config.lock_time, state.clock.now()),
+        "locked": SLOTS.iter().all(|slot| policy.is_locked(date, slot, now)),
+        "slots_locked": slots_locked,
         "slots": slots,
     }))
 }
@@ -898,7 +903,8 @@ pub async fn submit_score(
         return Err(AppError::bad("score_not_served", "这道餐品不在当餐选定里"));
     }
     let now = state.clock.now();
-    if !score_window_open(date, slot_after(state, slot), now) {
+    let policy = policy::load(state).await?.for_canteen(Some(canteen_id));
+    if !score_window_open(date, policy.serve_at(slot), now) {
         return Err(AppError::bad(
             "score_window_closed",
             "不在餐后一周的评分窗口内",
@@ -1060,7 +1066,6 @@ pub async fn score_targets(
     if !valid_slot(slot) {
         return Err(AppError::bad("slot_invalid", "餐次只有早、中、晚"));
     }
-    let open = score_window_open(date, slot_after(state, slot), state.clock.now());
     let order = sqlx::query(
         r#"
         SELECT canteen_id, ordering FROM meal_order
@@ -1077,6 +1082,14 @@ pub async fn score_targets(
         .as_ref()
         .filter(|row| row.get::<bool, _>("ordering"))
         .and_then(|row| row.get::<Option<Uuid>, _>("canteen_id"));
+    let open = score_window_open(
+        date,
+        policy::load(state)
+            .await?
+            .for_canteen(canteen_id)
+            .serve_at(slot),
+        state.clock.now(),
+    );
     if open {
         if let Some(canteen_id) = canteen_id {
             let rows = sqlx::query(

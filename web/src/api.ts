@@ -87,9 +87,23 @@ export function personName(
   return me?.username?.trim() ?? "";
 }
 
+export interface CanteenMealPolicy {
+  breakfast_at: string;
+  lunch_at: string;
+  dinner_at: string;
+  lock_lead_minutes: number;
+  inherited: {
+    breakfast_at: boolean;
+    lunch_at: boolean;
+    dinner_at: boolean;
+    lock_lead_minutes: boolean;
+  };
+}
+
 export interface Canteen {
   id: string;
   name: string;
+  meal_policy?: CanteenMealPolicy;
 }
 
 export interface Dish {

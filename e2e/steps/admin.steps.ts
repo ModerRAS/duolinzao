@@ -200,7 +200,7 @@ Given("某员工对范围内食堂的次日某餐已报餐", async () => {
   const inv = await s.call("/api/admin/invites", { method: "POST" });
   changeUser = uniqueTag("chg_");
   changeSlot = "lunch";
-  // 用当日：恒锁定（lock_deadline=昨日 09:00），且改单页默认日期就是当日，不碰日期选择器。
+  // 用当日：e2e 提前量 1440 分钟，当日三餐的截止都在前一天，所以整天都已锁；改单页默认日期就是当日。
   changeDate = shanghaiToday();
   const probe = await fetch(`${baseURL}/api/register`, {
     method: "POST",

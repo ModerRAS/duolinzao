@@ -301,7 +301,9 @@ Then("尚未锁定的工作日早餐都是不报", async ({ page }) => {
   const meals = await page.request.get(`/api/me/meals?start=${start}&end=${end}`).then((r) => r.json());
   const locked = new Set<string>(meals.locked_dates ?? []);
   let seen = 0;
-  for (let offset = 0; offset <= 14; offset += 1) {
+  // 锁定按餐判定：今天/明天可能只有部分餐次已锁（e2e 提前量 24h），
+  // 已锁的餐次生成任务不写，所以只从后天起断言「生成出来的循环」。
+  for (let offset = 2; offset <= 14; offset += 1) {
     const date = addDaysStr(start, offset);
     if (!isWorkDay(date, anchor) || locked.has(date)) continue;
     seen += 1;
@@ -338,11 +340,13 @@ Then("可切换已绑定食堂", async ({ page }) => {
 });
 
 Then("看到跨食堂按所选食堂生效的提示", async ({ page }) => {
-  await expect(page.getByText("跨食堂按当前选中的食堂生效。锁定时间一到，次日三餐一起锁定。")).toBeVisible();
+  await expect(
+    page.getByText("跨食堂按当前选中的食堂生效。每餐按该食堂的开饭时间提前锁定，早中晚各自判定。"),
+  ).toBeVisible();
 });
 
 Then("看到次日三餐锁定相关提示", async ({ page }) => {
-  await expect(page.getByText("锁定时间一到，次日三餐一起锁定。")).toBeVisible();
+  await expect(page.getByText("每餐按该食堂的开饭时间提前锁定，早中晚各自判定。")).toBeVisible();
 });
 
 When("将某一餐设为报餐", async ({ page }) => {

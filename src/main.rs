@@ -22,6 +22,13 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("{err}");
         std::process::exit(1);
     });
+    // 配置升级兼容：只写了旧 lock_time 时，提前量在解析阶段按早餐时刻换算过。
+    if config.lock_lead_from_legacy {
+        tracing::warn!(
+            lock_lead_minutes = config.lock_lead_minutes,
+            "schedule.lock_time 已废弃：本次按早餐开饭时刻换算成 lock_lead_minutes，请尽快把配置改成 lock_lead_minutes"
+        );
+    }
     // 双监听撞车是配置错误：两个 TcpListener 绑同一地址时管理面必定起不来，
     // 探针静默落空；启动即报错，比带病运行好排查。
     if config.bind == config.admin_bind {
