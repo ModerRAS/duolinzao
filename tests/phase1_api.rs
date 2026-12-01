@@ -298,7 +298,7 @@ async fn prepare() -> Api {
         TRUNCATE TABLE
             account, invite_code, canteen, role_assignment, canteen_member, canteen_staff,
             device, session, passkey, totp_credential, email_otp_challenge, magic_link, login_approval, login_attempt,
-            shift_plan, meal_template, meal_order, dish, menu_pick, score,
+            shift_plan, meal_template, meal_day_lock, meal_order, dish, menu_pick, score,
             comment, preference, notification, llm_channel, audit_log, app_setting, app_signing
         RESTART IDENTITY CASCADE
         "#,

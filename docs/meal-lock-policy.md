@@ -1,17 +1,16 @@
 > **实现状态（2026-12-01）**：已实现并合入 `feat/meal-policy`。落地时对早期草案做了三处简化，以代码为准：
 >
 > 1. 全局默认留在 `config.toml`（`breakfast_after / lunch_after / dinner_after` 即开饭时刻，新增 `lock_lead_minutes`），**不再存 `app_setting`、不加总管「全局默认」页**；食堂覆盖写在 `canteen` 表的四列上，NULL 即跟随全局。总管理要改默认就改配置文件重发。
-> 2. 不再新增落锁表：`meal_day_lock` 直接 DROP，不可逆凭据就是已有的 `meal_order.locked_at`；落锁由 `persist_locks(date)` 两条 SQL 按行判。
+> 2. 不再新增落锁表：不可逆凭据就是已有的 `meal_order.locked_at`，落锁由 `persist_locks(date)` 两条 SQL 按行判。旧的 `meal_day_lock` 这一版保留但不读写（滚动更新期间旧实例还往里写、回滚到旧镜像也要能起来），下个版本再删。
 > 3. 评分窗与供应冻结**跟着开饭时刻走**（同一字段），所以没有「评分窗保持不动」这一说——开饭时刻本来就是它们的起算点。
 >
 > 权限：食堂用 `menu.write` + 食堂范围改本食堂，`GET` 允许 `menu.read / optimizer.read / meal.admin_override`。接口 `GET|PUT /api/canteens/:id/meal-policy`。前端新增横屏「报餐截止」页。
 
 # 报餐锁定与开饭时刻改造方案（每食堂可配）
 
-> 状态：**待评审**（本文只是方案，尚未实现）。
-> 落地后需同步：[docs/requirements-phase1.md](requirements-phase1.md) §4.3、[specs/phase1/design.md](../specs/phase1/design.md) §5/§6、[AGENTS.md](../AGENTS.md) 的「截止」一行，以及 `docs/diagrams/` 下 4 张图。
+> 状态：**已实现**，见 [specs/meal-policy/](../specs/meal-policy/)。本文保留原始提案与推导过程，落地差异以状态块和代码为准。
 
-> **实现状态（2026-12-01）**：已实现并进入 PR #58，CI 全绿。与草案的差异见 `specs/meal-policy/design.md` 顶部：全局默认留在 config（不落 `app_setting`）、不新增落锁表（直接 DROP `meal_day_lock`）、评分窗跟着开饭时刻走。部署默认提前量 240 分钟（4 小时）。旧配置里的 `lock_time` 仍被接受：服务端按早餐开饭时刻换算一次并告警，升级当次不必改挂载配置。
+> **实现状态（2026-12-01）**：已实现并进入 PR #58，CI 全绿。部署默认提前量 240 分钟（4 小时）。旧配置里的 `lock_time` 仍被接受：服务端按早餐开饭时刻换算一次并告警，升级当次不必改挂载配置；`canteen` 只加列、`meal_day_lock` 保留，回滚只需回镜像。
 
 ## 0. 一句话结论
 
@@ -97,12 +96,13 @@ ALTER TABLE canteen
 --   serve_breakfast / serve_lunch / serve_dinner  -> "07:30"
 --   lock_lead_minutes                             -> 720
 
-DROP TABLE meal_day_lock;   -- 只写不读，无外键、无导出，DROP 安全
+-- 本版先不删：旧实例滚动期间还在写、回滚到旧镜像要能起来
+-- DROP TABLE meal_day_lock;
 ```
 
 选择「canteen 加列」而不是「canteen_meal_policy 行表」：餐次固定三个，行表要 3 倍行数、每次查询多一次 join/聚合，收益为零。
 
-**不引入新的落锁表**：`meal_order.locked_at` 已经逐行存在，是「锁定不可逆」的凭据。全局那个 `meal_day_lock` 从来不读，直接删掉。若将来需要「空餐也算锁过」的强保证，再加 `meal_lock_event`（决策点 5）。
+**不引入新的落锁表**：`meal_order.locked_at` 已经逐行存在，是「锁定不可逆」的凭据。全局那个 `meal_day_lock` 新代码不再读写，但这一版保留（回滚/滚动更新兼容），下个版本再删。若将来需要「空餐也算锁过」的强保证，再加 `meal_lock_event`（决策点 5）。
 
 ### 4.3 判定与落锁
 
@@ -216,7 +216,7 @@ lock_lead_minutes = 720       # 必填
 | 项 | 处理 |
 | --- | --- |
 | `schedule.lock_time` | 保留解析一版、忽略并 warn；新键必填。部署配置同 PR 更新 |
-| `meal_day_lock` | `DROP TABLE`；仓库内确认**无读点**、不在导出清单，但 [tests/phase1_api.rs:300](../tests/phase1_api.rs) 的 `TRUNCATE` 列表含它，迁移同 PR 删掉该行 |
+| `meal_day_lock` | 这一版**保留**：新代码不再读写，旧实例滚动期间仍会写、回滚到旧镜像也要能起来；下个版本再删 |
 | 历史 `meal_order.locked_at` | 原样保留，升级后不会解锁 |
 | 升级当天 | 旧值 09:00 不再生效，新值立即按库值算——升级前先在 `app_setting` 写好默认值（迁移里给一次性 INSERT，值取新 config） |
 | 导出 | `canteens.json` 增 4 列（[src/ops/admin.rs:654,704-710](../src/ops/admin.rs)），便于整库搬迁 |

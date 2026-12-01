@@ -1,7 +1,7 @@
 > **实现状态（2026-12-01）**：已实现并合入 `feat/meal-policy`。落地时对早期草案做了三处简化，以代码为准：
 >
 > 1. 全局默认留在 `config.toml`（`breakfast_after / lunch_after / dinner_after` 即开饭时刻，新增 `lock_lead_minutes`），**不再存 `app_setting`、不加总管「全局默认」页**；食堂覆盖写在 `canteen` 表的四列上，NULL 即跟随全局。总管理要改默认就改配置文件重发。
-> 2. 不再新增落锁表：`meal_day_lock` 直接 DROP，不可逆凭据就是已有的 `meal_order.locked_at`；落锁由 `persist_locks(date)` 两条 SQL 按行判。
+> 2. 不再新增落锁表：不可逆凭据就是已有的 `meal_order.locked_at`，落锁由 `persist_locks(date)` 两条 SQL 按行判。旧的 `meal_day_lock` 这一版**保留但不读写**（滚动更新期间旧实例还往里写、回滚到旧镜像也要能起来），下个版本再删。
 > 3. 评分窗与供应冻结**跟着开饭时刻走**（同一字段），所以没有「评分窗保持不动」这一说——开饭时刻本来就是它们的起算点。
 >
 > 权限：食堂用 `menu.write` + 食堂范围改本食堂，`GET` 允许 `menu.read / optimizer.read / meal.admin_override`。接口 `GET|PUT /api/canteens/:id/meal-policy`。前端新增横屏「报餐截止」页。
@@ -36,13 +36,14 @@ ALTER TABLE canteen
     ADD COLUMN lock_lead_minutes INTEGER
         CHECK (lock_lead_minutes IS NULL OR lock_lead_minutes BETWEEN 0 AND 10080);
 
--- 只写不读的整日锁表：仓库内唯一引用是 src/ops/meal.rs 的 INSERT
-DROP TABLE IF EXISTS meal_day_lock;
+-- 只写不读的整日锁表：新代码不再碰它，但这一版保留（旧实例滚动期间还在写、
+-- 回滚到旧镜像也要能起来）；下个版本再删。
+-- DROP TABLE IF EXISTS meal_day_lock;
 ```
 
 全局默认就是 `config.toml` 的 `[schedule]`：三项开饭时刻（沿用原字段名 `*_after`，语义已改为开饭时刻）加 `lock_lead_minutes`（必填，0–10080 分钟）。不写 `app_setting`，也不做运行时「全局默认」页——总管理要改默认就改配置重发，食堂的差异用覆盖列表达。
 
-**为什么不建新表**：餐次固定三个，行表要多 3 倍行数与 join；**为什么不保留 `meal_day_lock`**：它从来不读、不在导出清单里，「已锁不可逆」由逐行的 `meal_order.locked_at` 保证。
+**为什么不建新表**：餐次固定三个，行表要多 3 倍行数与 join；**为什么 `meal_day_lock` 现在不删**：它从来不读、不在导出清单里，「已锁不可逆」由逐行的 `meal_order.locked_at` 保证，而删掉会让「回滚到旧镜像」和「滚动更新中的旧实例」立刻写失败——留一版再删更安全。
 
 ## 判定
 
@@ -200,7 +201,7 @@ UPDATE meal_order o
 ## 迁移与回滚
 
 - `schedule.lock_time` 保留一版：能解析、忽略、启动打 `warn`；下一版删除。新键缺失按现有规则拒绝启动。
-- 发布顺序：迁移 → 后端（只加字段）→ 前端。回滚只需回镜像，`canteen` 新列与 `meal_day_lock` 的删除不可回滚，故迁移前先备份。
+- 发布顺序：迁移 → 后端（只加字段）→ 前端。这一版迁移只加列、不删表，回滚只需回镜像；`canteen` 新列对旧代码无感（旧代码不读它们）。
 - 导出 `canteens.json` 增四列，便于整库搬迁。
 
 ## 测试
