@@ -375,9 +375,12 @@ pub async fn put_meal(
     let target_locked = policies
         .for_canteen(canteen_id.or(existing_canteen))
         .is_locked(date, slot, now);
-    let source_locked = policies
-        .for_canteen(existing_canteen)
-        .is_locked(date, slot, now);
+    // 「迁出」只在已经有行时才有意义：没有行时只看目标食堂，否则全局默认的截止
+    // 会把「在一个还开着的食堂新报一餐」也拦掉。
+    let source_locked = existing.is_some()
+        && policies
+            .for_canteen(existing_canteen)
+            .is_locked(date, slot, now);
     if already_locked || target_locked || source_locked {
         persist_locks(state, date).await?;
         return Err(AppError::new(
