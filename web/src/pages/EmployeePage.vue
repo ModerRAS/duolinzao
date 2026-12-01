@@ -125,7 +125,6 @@ const mealCanteen = ref("");
 const anchor = ref(shanghaiToday());
 const weekAnchor = ref(weekStart(shanghaiToday()));
 const meals = ref<MealItem[]>([]);
-const lockedDates = ref<string[]>([]);
 const homeNext = ref<HomeNext | null>(null);
 const homeDays = ref<HomeDay[]>([]);
 const scoreDate = ref(shanghaiToday());
@@ -259,7 +258,6 @@ async function loadWeek() {
     `/api/me/meals?start=${start}&end=${end}`,
   );
   meals.value = body.items;
-  lockedDates.value = body.locked_dates ?? [];
 }
 
 async function loadBind() {
@@ -327,7 +325,7 @@ async function saveWork2() {
     return;
   }
   try {
-    await api("/api/me/shift", {
+    const saved = await api<{ generated: number; locked_days: string[] }>("/api/me/shift", {
       method: "PUT",
       body: JSON.stringify({
         kind: "work2_rest4",
@@ -335,7 +333,7 @@ async function saveWork2() {
         canteen_id: canteenId,
       }),
     });
-    showSuccessToast("已设为上二休四");
+    showSuccessToast(shiftToast("已设为上二休四", saved.locked_days ?? []));
     await loadShift();
   } catch (error) {
     toastError(error);
@@ -346,11 +344,11 @@ async function saveCustom() {
   const canteenId = boundCanteen();
   if (!canteenId) return;
   try {
-    await api("/api/me/shift", {
+    const saved = await api<{ generated: number; locked_days: string[] }>("/api/me/shift", {
       method: "PUT",
       body: JSON.stringify({ kind: "custom", canteen_id: canteenId }),
     });
-    showSuccessToast("已设为自定义排班");
+    showSuccessToast(shiftToast("已设为自定义排班", saved.locked_days ?? []));
     await loadShift();
   } catch (error) {
     toastError(error);
@@ -382,7 +380,7 @@ async function toggleCycle(slot: Slot, weekday?: number) {
 
 async function toggleMeal(date: string, slot: Slot) {
   const current = cell(date, slot);
-  if (dayLocked(date) || current?.locked) return;
+  if (slotLocked(date, slot)) return;
   const ordering = !(current?.ordering ?? false);
   if (ordering && !mealCanteen.value) {
     showFailToast("请先绑定并选择食堂");
@@ -480,8 +478,29 @@ async function readNote(item: Note) {
   }
 }
 
-function dayLocked(date: string) {
-  return lockedDates.value.includes(date) || SLOTS.some((slot) => cell(date, slot)?.locked);
+// 已经过截止的日期不会写上，必须说出来，不能只提示「已保存」。
+function shiftToast(base: string, lockedDays: string[]) {
+  if (!lockedDays.length) return base;
+  const first = lockedDays.slice(0, 3).map((date) => date.slice(5)).join("、");
+  const more = lockedDays.length > 3 ? " 等" : "";
+  return `${base}；${first}${more} 已过截止，这几天的报餐没有写入`;
+}
+
+const selectedPolicy = computed(() => {
+  const found = bound.value.find((item) => item.id === mealCanteen.value);
+  return found?.meal_policy ?? null;
+});
+
+function leadLabel(minutes: number) {
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (!hours) return `${rest} 分钟`;
+  return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
+}
+
+// 锁定按 (食堂, 日期, 餐次) 各自判定：这里只认服务端给这一格的结论。
+function slotLocked(date: string, slot: Slot) {
+  return !!cell(date, slot)?.locked;
 }
 
 function mealTone(date: string, slot: Slot) {
@@ -493,13 +512,13 @@ function mealTone(date: string, slot: Slot) {
 
 function mealClass(date: string, slot: Slot) {
   const tone = mealTone(date, slot);
-  return dayLocked(date) ? `${tone} is-locked` : tone;
+  return slotLocked(date, slot) ? `${tone} is-locked` : tone;
 }
 
 function mealText(date: string, slot: Slot) {
   const mark = mealTone(date, slot) === "yes" ? "报" : mealTone(date, slot) === "no" ? "不报" : "未定";
   const name = SLOT_SHORT[slot];
-  return dayLocked(date) ? `${name} ${mark} 已锁定` : name;
+  return slotLocked(date, slot) ? `${name} ${mark} 已锁定` : name;
 }
 
 function homeClass(state: string) {
@@ -638,7 +657,7 @@ onMounted(() => {
       </template>
 
       <template v-else-if="tab === 'meal' && screen === 'week'">
-        <van-notice-bar wrapable text="跨食堂按当前选中的食堂生效。锁定时间一到，次日三餐一起锁定。锁定后仍能看出报或不报。这里只改这一天。" />
+        <van-notice-bar wrapable text="跨食堂按当前选中的食堂生效。每餐按该食堂的开饭时间提前锁定，早中晚各自判定。锁定后仍能看出报或不报。这里只改这一天。" />
         <div class="pills">
           <button type="button" class="pill" @click="weekAnchor = addDays(weekAnchor, -7)">上一周</button>
           <button type="button" class="pill" @click="weekAnchor = addDays(weekAnchor, 7)">下一周</button>
@@ -654,6 +673,9 @@ onMounted(() => {
           >{{ item.name }}</button>
         </div>
         <p v-else class="hint">还没有绑定食堂，不能报餐。</p>
+        <p v-if="selectedPolicy" class="hint">
+          该食堂：早 {{ selectedPolicy.breakfast_at }}、中 {{ selectedPolicy.lunch_at }}、晚 {{ selectedPolicy.dinner_at }} 开饭，提前 {{ leadLabel(selectedPolicy.lock_lead_minutes) }} 锁定。
+        </p>
         <article v-for="day in weekDays" :key="day" class="panel">
           <h3>{{ weekdayLabel(day) }} {{ day.slice(5) }}</h3>
           <div class="pills">
@@ -663,7 +685,7 @@ onMounted(() => {
               type="button"
               class="pill"
               :class="mealClass(day, slot)"
-              :disabled="dayLocked(day)"
+              :disabled="slotLocked(day, slot)"
               @click="toggleMeal(day, slot)"
             >
               {{ mealText(day, slot) }}

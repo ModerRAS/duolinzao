@@ -2,6 +2,7 @@ pub mod admin;
 pub mod app_signing;
 pub mod catalog;
 pub mod meal;
+pub mod policy;
 pub mod session;
 
 use chrono::{DateTime, Duration, Utc};

@@ -22,7 +22,7 @@ password = ""
 from = ""
 
 [schedule]
-lock_time = "REPLACE_ME"
+lock_lead_minutes = "REPLACE_ME"
 breakfast_after = "REPLACE_ME"
 lunch_after = "REPLACE_ME"
 dinner_after = "REPLACE_ME"

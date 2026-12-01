@@ -3,10 +3,11 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::policy::{self, PolicySet};
 use super::{audit_user, GENERATE_HORIZON_DAYS};
 use crate::domain::{
-    dsl_prompt, is_work_day, local_script_dsl, meal_is_locked, order_color, parse_dsl_text,
-    resolve_meal, shanghai_at, shanghai_date, upsert_override, valid_slot, MealDsl, WeekDay, SLOTS,
+    dsl_prompt, is_work_day, local_script_dsl, order_color, parse_dsl_text, resolve_meal,
+    shanghai_date, upsert_override, valid_slot, MealDsl, WeekDay, SLOTS,
 };
 use crate::error::AppError;
 use crate::extract::CurrentUser;
@@ -57,7 +58,7 @@ pub async fn put_shift(
     .await?;
     let template_id = upsert_template(&mut tx, user.account_id, &dsl, now).await?;
     tx.commit().await?;
-    let written = generate_range(state, user.account_id, horizon(state)).await?;
+    let generated = generate_range(state, user.account_id, horizon(state)).await?;
     audit_user(
         state,
         user,
@@ -71,7 +72,8 @@ pub async fn put_shift(
     Ok(json!({
         "id": template_id,
         "dsl": dsl,
-        "generated": written,
+        "generated": generated.written,
+        "locked_days": generated.locked_days,
     }))
 }
 
@@ -113,17 +115,23 @@ pub async fn put_cycle(
             _ => {}
         }
     } else {
-        return Err(AppError::bad("shift_kind_invalid", "班制只有上二休四和自定义"));
+        return Err(AppError::bad(
+            "shift_kind_invalid",
+            "班制只有上二休四和自定义",
+        ));
     }
     let now = state.clock.now();
     let mode_custom = dsl.mode == "custom";
     let weekday_filter = weekday;
-    let lock_time = state.config.lock_time;
+    let policies = policy::load(state).await?;
     dsl.overrides.retain(|item| {
         if item.slot != slot {
             return true;
         }
-        if meal_is_locked(item.date, lock_time, now) {
+        if policies
+            .for_canteen(item.canteen_id)
+            .is_locked(item.date, &item.slot, now)
+        {
             return true;
         }
         if mode_custom {
@@ -142,7 +150,7 @@ pub async fn put_cycle(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    let written = generate_range(state, user.account_id, horizon(state)).await?;
+    let generated = generate_range(state, user.account_id, horizon(state)).await?;
     audit_user(
         state,
         user,
@@ -156,7 +164,8 @@ pub async fn put_cycle(
     Ok(json!({
         "id": template_id,
         "dsl": dsl,
-        "generated": written,
+        "generated": generated.written,
+        "locked_days": generated.locked_days,
     }))
 }
 
@@ -182,10 +191,11 @@ pub async fn get_template(state: &AppState, user: &CurrentUser) -> Result<Value,
         return Ok(json!({"id": null, "dsl": null, "preview": []}));
     };
     let now = state.clock.now();
+    let policies = policy::load(state).await?;
     Ok(json!({
         "id": id,
         "dsl": dsl,
-        "preview": preview(&dsl, shanghai_date(now), 7, state.config.lock_time, now),
+        "preview": preview(&dsl, shanghai_date(now), 7, &policies, now),
     }))
 }
 
@@ -214,7 +224,7 @@ pub async fn put_template(
         .await?;
     sync_shift(&mut tx, user.account_id, &dsl, now).await?;
     tx.commit().await?;
-    let written = generate_range(state, user.account_id, horizon(state)).await?;
+    let generated = generate_range(state, user.account_id, horizon(state)).await?;
     audit_user(
         state,
         user,
@@ -225,7 +235,12 @@ pub async fn put_template(
         json!({"mode": dsl.mode}),
     )
     .await?;
-    Ok(json!({"id": template_id, "dsl": dsl, "generated": written}))
+    Ok(json!({
+        "id": template_id,
+        "dsl": dsl,
+        "generated": generated.written,
+        "locked_days": generated.locked_days,
+    }))
 }
 
 pub async fn put_slot(
@@ -256,10 +271,13 @@ pub async fn put_slot(
         .bind(template_id)
         .execute(&state.pool)
         .await?;
-    let locked = meal_is_locked(date, state.config.lock_time, now);
+    let policies = policy::load(state).await?;
+    let resolved = resolve_meal(&dsl, date, slot);
+    let policy = policies.for_canteen(resolved.canteen_id.or(canteen_id));
+    let locked = policy.is_locked(date, slot, now);
     let mut order_updated = false;
     if !locked {
-        persist_lock_if_needed(state, date).await?;
+        persist_locks(state, date).await?;
         let kind = shift_kind(state, user.account_id).await?;
         order_updated = write_resolved(
             state,
@@ -269,6 +287,7 @@ pub async fn put_slot(
             &dsl,
             "dsl",
             kind.as_deref(),
+            &policies,
         )
         .await?;
     }
@@ -303,7 +322,7 @@ pub async fn apply_template(
         return Err(AppError::bad("range_invalid", "套用日期范围无效"));
     }
     ensure_template_owner(state, user.account_id, template_id).await?;
-    let written = generate_range(state, user.account_id, start..=end).await?;
+    let generated = generate_range(state, user.account_id, start..=end).await?;
     audit_user(
         state,
         user,
@@ -311,10 +330,13 @@ pub async fn apply_template(
         "meal_template_apply",
         Some("meal_template"),
         Some(template_id.to_string()),
-        json!({"start": start, "end": end, "written": written}),
+        json!({"start": start, "end": end, "written": generated.written}),
     )
     .await?;
-    Ok(json!({"written": written}))
+    Ok(json!({
+        "written": generated.written,
+        "locked_days": generated.locked_days,
+    }))
 }
 
 pub async fn put_meal(
@@ -330,8 +352,34 @@ pub async fn put_meal(
         return Err(AppError::bad("slot_invalid", "餐次只有早、中、晚"));
     }
     let now = state.clock.now();
-    if meal_is_locked(date, state.config.lock_time, now) {
-        persist_lock_if_needed(state, date).await?;
+    let policies = policy::load(state).await?;
+    let existing = sqlx::query(
+        "SELECT canteen_id, locked_at FROM meal_order WHERE account_id = $1 AND meal_date = $2 AND slot = $3",
+    )
+    .bind(user.account_id)
+    .bind(date)
+    .bind(slot)
+    .fetch_optional(&state.pool)
+    .await?;
+    let existing_canteen = existing
+        .as_ref()
+        .and_then(|row| row.get::<Option<Uuid>, _>("canteen_id"));
+    let already_locked = existing
+        .as_ref()
+        .map(|row| {
+            row.get::<Option<chrono::DateTime<Utc>>, _>("locked_at")
+                .is_some()
+        })
+        .unwrap_or(false);
+    // 双闸：新目标食堂这一餐已锁不能报进来；已有行所属食堂已锁也不能悄悄迁走。
+    let target_locked = policies
+        .for_canteen(canteen_id.or(existing_canteen))
+        .is_locked(date, slot, now);
+    let source_locked = policies
+        .for_canteen(existing_canteen)
+        .is_locked(date, slot, now);
+    if already_locked || target_locked || source_locked {
+        persist_locks(state, date).await?;
         return Err(AppError::new(
             axum::http::StatusCode::FORBIDDEN,
             "meal_locked",
@@ -402,11 +450,29 @@ pub async fn list_meals(
     .fetch_all(&state.pool)
     .await?;
     let now = state.clock.now();
+    let policies = policy::load(state).await?;
+    let cell = |date: NaiveDate, slot: &str| {
+        rows.iter().find(|row| {
+            row.get::<NaiveDate, _>("meal_date") == date && row.get::<String, _>("slot") == slot
+        })
+    };
+    // 兼容字段：一条日期只有在三餐都被锁住时才进 locked_dates（无行的餐次按全局默认判）。
     let mut locked_dates = Vec::new();
     if end >= start {
         let mut cursor = start;
         loop {
-            if meal_is_locked(cursor, state.config.lock_time, now) {
+            let all_locked = SLOTS.iter().all(|slot| {
+                let row = cell(cursor, slot);
+                let canteen = row.and_then(|row| row.get::<Option<Uuid>, _>("canteen_id"));
+                let persisted = row
+                    .map(|row| {
+                        row.get::<Option<chrono::DateTime<Utc>>, _>("locked_at")
+                            .is_some()
+                    })
+                    .unwrap_or(false);
+                persisted || policies.for_canteen(canteen).is_locked(cursor, slot, now)
+            });
+            if all_locked {
                 locked_dates.push(cursor);
             }
             if cursor >= end {
@@ -418,15 +484,20 @@ pub async fn list_meals(
     Ok(json!({
         "items": rows.iter().map(|row| {
             let date: NaiveDate = row.get("meal_date");
+            let slot: String = row.get("slot");
+            let canteen_id = row.get::<Option<Uuid>, _>("canteen_id");
             let ordering: bool = row.get("ordering");
+            let policy = policies.for_canteen(canteen_id);
             json!({
                 "date": date,
-                "slot": row.get::<String, _>("slot"),
-                "canteen_id": row.get::<Option<Uuid>, _>("canteen_id"),
+                "slot": slot,
+                "canteen_id": canteen_id,
                 "ordering": ordering,
                 "source": row.get::<String, _>("source"),
                 "locked": row.get::<Option<chrono::DateTime<Utc>>, _>("locked_at").is_some()
-                    || meal_is_locked(date, state.config.lock_time, now),
+                    || policy.is_locked(date, &slot, now),
+                "serve_at": policy.serve_at(&slot).format("%H:%M").to_string(),
+                "lock_deadline": policy.lock_deadline(date, &slot),
                 "color": order_color(ordering),
             })
         }).collect::<Vec<_>>(),
@@ -476,8 +547,14 @@ pub async fn admin_put_meal(
     }
     let hit = hit.unwrap();
     let now = state.clock.now();
-    if meal_is_locked(date, state.config.lock_time, now) {
-        persist_lock_if_needed(state, date).await?;
+    let policies = policy::load(state).await?;
+    let existing_canteen = existing
+        .as_ref()
+        .and_then(|row| row.get::<Option<Uuid>, _>("canteen_id"));
+    let policy = policies.for_canteen(canteen_id.or(existing_canteen));
+    let locked = policy.is_locked(date, slot, now);
+    if locked {
+        persist_locks(state, date).await?;
     }
     // 管理员改单已在上文鉴权（meal.admin_override + 食堂范围），这里必须能复写已锁定的行。
     // upsert_order 的 WHERE locked_at IS NULL 是防员工/任务写锁单，不能挡管理员，所以这里直写。
@@ -501,7 +578,7 @@ pub async fn admin_put_meal(
     .bind(now)
     .execute(&state.pool)
     .await?;
-    if meal_is_locked(date, state.config.lock_time, now) {
+    if locked {
         sqlx::query(
             r#"
             UPDATE meal_order SET locked_at = $4
@@ -555,9 +632,20 @@ pub async fn admin_list_meals(
     .bind(canteen_id)
     .fetch_all(&state.pool)
     .await?;
-    let locked = meal_is_locked(date, state.config.lock_time, state.clock.now());
+    let now = state.clock.now();
+    let policies = policy::load(state).await?;
+    let policy = policies.for_canteen(Some(canteen_id));
+    let mut slots_locked = serde_json::Map::new();
+    for slot in SLOTS {
+        slots_locked.insert(
+            (*slot).to_string(),
+            json!(policy.is_locked(date, slot, now)),
+        );
+    }
+    let locked = SLOTS.iter().all(|slot| policy.is_locked(date, slot, now));
     Ok(json!({
         "locked": locked,
+        "slots_locked": slots_locked,
         "items": rows.iter().map(|row| json!({
             "account_id": row.get::<Uuid, _>("account_id"),
             "username": row.get::<String, _>("username"),
@@ -682,7 +770,7 @@ pub async fn generate_template(
     let template_id = upsert_template(&mut tx, user.account_id, &dsl, now).await?;
     sync_shift(&mut tx, user.account_id, &dsl, now).await?;
     tx.commit().await?;
-    let written = generate_range(state, user.account_id, horizon(state)).await?;
+    let generated = generate_range(state, user.account_id, horizon(state)).await?;
     audit_user(
         state,
         user,
@@ -693,11 +781,13 @@ pub async fn generate_template(
         json!({"mode": dsl.mode}),
     )
     .await?;
+    let policies = policy::load(state).await?;
     Ok(json!({
         "id": template_id,
         "dsl": dsl,
-        "generated": written,
-        "preview": preview(&dsl, today, 7, state.config.lock_time, state.clock.now()),
+        "generated": generated.written,
+        "locked_days": generated.locked_days,
+        "preview": preview(&dsl, today, 7, &policies, state.clock.now()),
     }))
 }
 
@@ -705,7 +795,7 @@ pub async fn maintenance(state: &AppState) -> Result<(), AppError> {
     let today = shanghai_date(state.clock.now());
     for offset in -1..=2 {
         let date = today + Duration::days(offset);
-        persist_lock_if_needed(state, date).await?;
+        persist_locks(state, date).await?;
     }
     let accounts: Vec<Uuid> = sqlx::query_scalar(
         r#"
@@ -731,13 +821,23 @@ fn horizon(state: &AppState) -> std::ops::RangeInclusive<NaiveDate> {
     today..=(today + Duration::days(GENERATE_HORIZON_DAYS))
 }
 
+/// 一次生成的结果。`locked_days` 回给前端：班制存下来了，但这些天已经过截止，没写进去。
+pub struct Generated {
+    pub written: u32,
+    pub locked_days: Vec<NaiveDate>,
+}
+
 pub async fn generate_range(
     state: &AppState,
     account_id: Uuid,
     dates: std::ops::RangeInclusive<NaiveDate>,
-) -> Result<u32, AppError> {
+) -> Result<Generated, AppError> {
+    let mut outcome = Generated {
+        written: 0,
+        locked_days: Vec::new(),
+    };
     let Some((_, dsl)) = load_template(state, account_id).await? else {
-        return Ok(0);
+        return Ok(outcome);
     };
     let eligible: bool = sqlx::query_scalar(
         r#"
@@ -749,27 +849,44 @@ pub async fn generate_range(
     .fetch_one(&state.pool)
     .await?;
     if !eligible {
-        return Ok(0);
+        return Ok(outcome);
     }
-    let mut written = 0u32;
+    let policies = policy::load(state).await?;
+    let now = state.clock.now();
     let mut date = *dates.start();
     let end = *dates.end();
     let kind = shift_kind(state, account_id).await?;
     while date <= end {
-        if meal_is_locked(date, state.config.lock_time, state.clock.now()) {
-            persist_lock_if_needed(state, date).await?;
-        } else {
-            for slot in SLOTS {
-                if write_resolved(state, account_id, date, slot, &dsl, "dsl", kind.as_deref())
-                    .await?
-                {
-                    written += 1;
-                }
+        // 三餐各自判：12/1 中午时今天晚饭已锁，但明天全天照写，不再整天丢掉。
+        let mut any_locked = false;
+        for slot in SLOTS {
+            let canteen = resolve_meal(&dsl, date, slot).canteen_id;
+            if policies.for_canteen(canteen).is_locked(date, slot, now) {
+                any_locked = true;
+                continue;
             }
+            if write_resolved(
+                state,
+                account_id,
+                date,
+                slot,
+                &dsl,
+                "dsl",
+                kind.as_deref(),
+                &policies,
+            )
+            .await?
+            {
+                outcome.written += 1;
+            }
+        }
+        if any_locked {
+            persist_locks(state, date).await?;
+            outcome.locked_days.push(date);
         }
         date += Duration::days(1);
     }
-    Ok(written)
+    Ok(outcome)
 }
 
 async fn shift_kind(state: &AppState, account_id: Uuid) -> Result<Option<String>, AppError> {
@@ -788,11 +905,15 @@ async fn write_resolved(
     dsl: &MealDsl,
     source: &str,
     shift_kind: Option<&str>,
+    policies: &PolicySet,
 ) -> Result<bool, AppError> {
-    if meal_is_locked(date, state.config.lock_time, state.clock.now()) {
+    let resolved = resolve_meal(dsl, date, slot);
+    if policies
+        .for_canteen(resolved.canteen_id)
+        .is_locked(date, slot, state.clock.now())
+    {
         return Ok(false);
     }
-    let resolved = resolve_meal(dsl, date, slot);
     let existing: Option<(bool,)> = sqlx::query_as(
         r#"
         SELECT ordering FROM meal_order
@@ -895,26 +1016,63 @@ async fn upsert_order(
     Ok(())
 }
 
-pub async fn persist_lock_if_needed(state: &AppState, date: NaiveDate) -> Result<(), AppError> {
+/// 把这一天已经过截止的行补上 `locked_at`。
+///
+/// 判定下推给数据库：每行按自己食堂的开饭时刻与提前量算，一条语句覆盖整天。
+/// 时间一律按 Asia/Shanghai 解释（与 `shanghai_at` 同口径）。
+pub async fn persist_locks(state: &AppState, date: NaiveDate) -> Result<(), AppError> {
     let now = state.clock.now();
-    if !meal_is_locked(date, state.config.lock_time, now) {
-        return Ok(());
-    }
+    let defaults = policy::default_policy(state);
     sqlx::query(
         r#"
-        INSERT INTO meal_day_lock (meal_date, locked_at) VALUES ($1, $2)
-        ON CONFLICT (meal_date) DO NOTHING
+        UPDATE meal_order o
+           SET locked_at = $2
+          FROM canteen c
+         WHERE o.meal_date = $1
+           AND o.locked_at IS NULL
+           AND o.canteen_id = c.id
+           AND $2 >= (
+                (o.meal_date + CASE o.slot
+                      WHEN 'breakfast' THEN COALESCE(c.breakfast_at, $3::time)
+                      WHEN 'lunch' THEN COALESCE(c.lunch_at, $4::time)
+                      ELSE COALESCE(c.dinner_at, $5::time) END)::timestamp
+                AT TIME ZONE 'Asia/Shanghai')
+                - make_interval(mins => COALESCE(c.lock_lead_minutes, $6))
         "#,
     )
     .bind(date)
     .bind(now)
+    .bind(defaults.breakfast)
+    .bind(defaults.lunch)
+    .bind(defaults.dinner)
+    .bind(defaults.lock_lead_minutes as i32)
     .execute(&state.pool)
     .await?;
-    sqlx::query("UPDATE meal_order SET locked_at = $2 WHERE meal_date = $1 AND locked_at IS NULL")
-        .bind(date)
-        .bind(now)
-        .execute(&state.pool)
-        .await?;
+    // 没有食堂的行（历史「不报」标记）按全局默认判。
+    sqlx::query(
+        r#"
+        UPDATE meal_order o
+           SET locked_at = $2
+         WHERE o.meal_date = $1
+           AND o.locked_at IS NULL
+           AND o.canteen_id IS NULL
+           AND $2 >= (
+                (o.meal_date + CASE o.slot
+                      WHEN 'breakfast' THEN $3::time
+                      WHEN 'lunch' THEN $4::time
+                      ELSE $5::time END)::timestamp
+                AT TIME ZONE 'Asia/Shanghai')
+                - make_interval(mins => $6)
+        "#,
+    )
+    .bind(date)
+    .bind(now)
+    .bind(defaults.breakfast)
+    .bind(defaults.lunch)
+    .bind(defaults.dinner)
+    .bind(defaults.lock_lead_minutes as i32)
+    .execute(&state.pool)
+    .await?;
     Ok(())
 }
 
@@ -1033,20 +1191,30 @@ async fn sync_shift(
     Ok(())
 }
 
+fn slot_rank(slot: &str) -> usize {
+    SLOTS
+        .iter()
+        .position(|item| *item == slot)
+        .unwrap_or(SLOTS.len())
+}
+
 fn preview(
     dsl: &MealDsl,
     start: NaiveDate,
     days: i64,
-    lock_time: chrono::NaiveTime,
+    policies: &PolicySet,
     now: chrono::DateTime<Utc>,
 ) -> Vec<Value> {
     (0..days)
         .map(|offset| {
             let date = start + Duration::days(offset);
-            let locked = meal_is_locked(date, lock_time, now);
             let mut slots = serde_json::Map::new();
+            let mut all_locked = true;
             for slot in SLOTS {
                 let resolved = resolve_meal(dsl, date, slot);
+                let policy = policies.for_canteen(resolved.canteen_id);
+                let locked = policy.is_locked(date, slot, now);
+                all_locked &= locked;
                 slots.insert(
                     (*slot).to_string(),
                     json!({
@@ -1054,20 +1222,14 @@ fn preview(
                         "color": if locked { "locked" } else { order_color(resolved.ordering) },
                         "canteen_id": resolved.canteen_id,
                         "locked": locked,
+                        "serve_at": policy.serve_at(slot).format("%H:%M").to_string(),
+                        "lock_deadline": policy.lock_deadline(date, slot),
                     }),
                 );
             }
-            json!({"date": date, "locked": locked, "slots": slots})
+            json!({"date": date, "locked": all_locked, "slots": slots})
         })
         .collect()
-}
-
-fn meal_after(state: &AppState, slot: &str) -> chrono::NaiveTime {
-    match slot {
-        "breakfast" => state.config.breakfast_after,
-        "lunch" => state.config.lunch_after,
-        _ => state.config.dinner_after,
-    }
 }
 
 pub async fn home_board(state: &AppState, user: &CurrentUser) -> Result<Value, AppError> {
@@ -1088,27 +1250,36 @@ pub async fn home_board(state: &AppState, user: &CurrentUser) -> Result<Value, A
     .fetch_all(&state.pool)
     .await?;
 
-    let mut next_hit: Option<(NaiveDate, String, Option<Uuid>)> = None;
-    for offset in 0..14 {
-        let date = today + Duration::days(offset);
-        for slot in SLOTS {
-            if now >= shanghai_at(date, meal_after(state, slot)) {
-                continue;
-            }
-            let hit = rows.iter().find(|row| {
-                row.get::<NaiveDate, _>("meal_date") == date
-                    && row.get::<String, _>("slot") == *slot
-                    && row.get::<bool, _>("ordering")
-            });
-            if let Some(row) = hit {
-                next_hit = Some((date, (*slot).to_string(), row.get("canteen_id")));
-                break;
-            }
-        }
-        if next_hit.is_some() {
-            break;
-        }
-    }
+    let policies = policy::load(state).await?;
+    // 「下一顿」= 已报餐、且按该行食堂的开饭时刻还没开始的最近一餐。
+    // 排序按 (日期, 早中晚)，不能用字符串序（breakfast/dinner/lunch）。
+    let mut ordered: Vec<&sqlx::postgres::PgRow> = rows
+        .iter()
+        .filter(|row| row.get::<bool, _>("ordering"))
+        .collect();
+    ordered.sort_by_key(|row| {
+        (
+            row.get::<NaiveDate, _>("meal_date"),
+            slot_rank(&row.get::<String, _>("slot")),
+        )
+    });
+    let next_hit = ordered
+        .into_iter()
+        .find(|row| {
+            let date: NaiveDate = row.get("meal_date");
+            let slot: String = row.get("slot");
+            let canteen: Option<Uuid> = row.get("canteen_id");
+            !policies
+                .for_canteen(canteen)
+                .service_started(date, &slot, now)
+        })
+        .map(|row| {
+            (
+                row.get::<NaiveDate, _>("meal_date"),
+                row.get::<String, _>("slot"),
+                row.get::<Option<Uuid>, _>("canteen_id"),
+            )
+        });
 
     let next = match next_hit {
         None => Value::Null,
@@ -1159,19 +1330,23 @@ pub async fn home_board(state: &AppState, user: &CurrentUser) -> Result<Value, A
     let mut days = Vec::new();
     for offset in 0..7 {
         let date = today + Duration::days(offset);
-        let locked = meal_is_locked(date, state.config.lock_time, now)
-            || rows.iter().any(|row| {
-                row.get::<NaiveDate, _>("meal_date") == date
-                    && row
-                        .get::<Option<chrono::DateTime<Utc>>, _>("locked_at")
-                        .is_some()
-            });
         let mut slots = serde_json::Map::new();
+        let mut all_locked = true;
         for slot in SLOTS {
             let row = rows.iter().find(|row| {
                 row.get::<NaiveDate, _>("meal_date") == date
                     && row.get::<String, _>("slot") == *slot
             });
+            let canteen = row.and_then(|row| row.get::<Option<Uuid>, _>("canteen_id"));
+            let policy = policies.for_canteen(canteen);
+            let persisted = row
+                .map(|row| {
+                    row.get::<Option<chrono::DateTime<Utc>>, _>("locked_at")
+                        .is_some()
+                })
+                .unwrap_or(false);
+            let locked = persisted || policy.is_locked(date, slot, now);
+            all_locked &= locked;
             let state_name = if row.is_none() {
                 "unset"
             } else if row.unwrap().get::<bool, _>("ordering") {
@@ -1181,10 +1356,15 @@ pub async fn home_board(state: &AppState, user: &CurrentUser) -> Result<Value, A
             };
             slots.insert(
                 (*slot).to_string(),
-                json!({"state": state_name, "locked": locked}),
+                json!({
+                    "state": state_name,
+                    "locked": locked,
+                    "serve_at": policy.serve_at(slot).format("%H:%M").to_string(),
+                    "lock_deadline": policy.lock_deadline(date, slot),
+                }),
             );
         }
-        days.push(json!({"date": date, "locked": locked, "slots": slots}));
+        days.push(json!({"date": date, "locked": all_locked, "slots": slots}));
     }
 
     Ok(json!({"next": next, "days": days}))

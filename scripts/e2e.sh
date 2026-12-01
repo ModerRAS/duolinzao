@@ -49,7 +49,7 @@ set("webauthn", "rp_origin", `"${process.env.DLZ_RP_ORIGIN}"`);
 // 步骤里从不调用 email-otp/request，所以不会连 smtp.example.invalid。
 set("smtp", "host", '"smtp.example.invalid"');
 set("smtp", "from", '"e2e@example.invalid"');
-set("schedule", "lock_time", '"09:00"');
+set("schedule", "lock_lead_minutes", '720');
 set("schedule", "breakfast_after", '"09:30"');
 set("schedule", "lunch_after", '"13:30"');
 set("schedule", "dinner_after", '"19:30"');

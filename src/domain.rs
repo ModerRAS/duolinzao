@@ -41,24 +41,45 @@ pub fn shanghai_date(now: DateTime<Utc>) -> NaiveDate {
     now.with_timezone(&Shanghai).date_naive()
 }
 
-pub fn lock_deadline(meal_date: NaiveDate, lock_time: NaiveTime) -> DateTime<Utc> {
-    let previous = meal_date.pred_opt().expect("日期");
-    shanghai_at(previous, lock_time)
+/// 一个食堂（或全局默认）的三餐开饭时刻与提前锁定分钟数。
+///
+/// 锁定时刻 = 该餐开饭时刻 − `lock_lead_minutes`。三餐各自判定：早饭锁了，午饭
+/// 晚饭可能还开着。提前量为 0 表示开饭即锁；开饭时刻本身还决定供应冻结与评分起算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MealPolicy {
+    pub breakfast: NaiveTime,
+    pub lunch: NaiveTime,
+    pub dinner: NaiveTime,
+    pub lock_lead_minutes: i64,
 }
 
-pub fn meal_is_locked(meal_date: NaiveDate, lock_time: NaiveTime, now: DateTime<Utc>) -> bool {
-    now >= lock_deadline(meal_date, lock_time)
+impl MealPolicy {
+    pub fn serve_at(&self, slot: &str) -> NaiveTime {
+        match slot {
+            "breakfast" => self.breakfast,
+            "lunch" => self.lunch,
+            _ => self.dinner,
+        }
+    }
+
+    pub fn lock_deadline(&self, meal_date: NaiveDate, slot: &str) -> DateTime<Utc> {
+        shanghai_at(meal_date, self.serve_at(slot)) - Duration::minutes(self.lock_lead_minutes)
+    }
+
+    pub fn is_locked(&self, meal_date: NaiveDate, slot: &str, now: DateTime<Utc>) -> bool {
+        now >= self.lock_deadline(meal_date, slot)
+    }
+
+    /// 开饭时刻一到，这一餐已经开饭：供应从这里冻结，评分从这里起算。
+    pub fn service_started(&self, meal_date: NaiveDate, slot: &str, now: DateTime<Utc>) -> bool {
+        now >= shanghai_at(meal_date, self.serve_at(slot))
+    }
 }
 
 pub fn score_window_open(meal_date: NaiveDate, after: NaiveTime, now: DateTime<Utc>) -> bool {
     let start = shanghai_at(meal_date, after);
     let end = start + Duration::days(7);
     now >= start && now < end
-}
-
-/// 餐后时刻一到，这一餐已经开饭。供应从这时起冻结，评分对着开饭时的选定。
-pub fn service_started(meal_date: NaiveDate, after: NaiveTime, now: DateTime<Utc>) -> bool {
-    now >= shanghai_at(meal_date, after)
 }
 
 pub fn is_work_day(date: NaiveDate, anchor: NaiveDate) -> bool {
@@ -393,8 +414,7 @@ pub fn validate_llm_base_url(base_url: &str) -> Result<(), String> {
         .host_str()
         .ok_or_else(|| "channel_base_url_invalid".to_string())?;
     let host_lower = host.to_ascii_lowercase();
-    let is_localhost_name =
-        host_lower == "localhost" || host_lower.ends_with(".localhost");
+    let is_localhost_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
     match url.scheme() {
         "https" => {
             if is_localhost_name {
@@ -689,11 +709,17 @@ mod tests {
     }
 
     #[test]
-    fn service_starts_at_the_meal_after_time() {
+    fn service_starts_at_the_serve_time() {
         let day = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
-        let after = NaiveTime::from_hms_opt(8, 30, 0).unwrap();
-        assert!(!service_started(day, after, at(2026, 10, 10, 8, 29)));
-        assert!(service_started(day, after, at(2026, 10, 10, 8, 30)));
+        let p = MealPolicy {
+            breakfast: NaiveTime::from_hms_opt(8, 30, 0).unwrap(),
+            lunch: NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
+            dinner: NaiveTime::from_hms_opt(18, 0, 0).unwrap(),
+            lock_lead_minutes: 600,
+        };
+        assert!(!p.service_started(day, "breakfast", at(2026, 10, 10, 8, 29)));
+        assert!(p.service_started(day, "breakfast", at(2026, 10, 10, 8, 30)));
+        let after = p.serve_at("breakfast");
         assert!(!score_window_open(day, after, at(2026, 10, 10, 8, 29)));
         assert!(score_window_open(day, after, at(2026, 10, 10, 8, 30)));
     }
@@ -728,17 +754,60 @@ mod tests {
         );
     }
 
+    fn policy(lead_minutes: i64) -> MealPolicy {
+        MealPolicy {
+            breakfast: NaiveTime::from_hms_opt(7, 30, 0).unwrap(),
+            lunch: NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
+            dinner: NaiveTime::from_hms_opt(17, 30, 0).unwrap(),
+            lock_lead_minutes: lead_minutes,
+        }
+    }
+
+    #[test]
+    fn each_slot_locks_on_its_own_serve_time_minus_lead() {
+        let p = policy(12 * 60);
+        let day = NaiveDate::from_ymd_opt(2026, 10, 11).unwrap();
+        // 早饭 07:30 − 12h = 前一天 19:30
+        assert!(!p.is_locked(day, "breakfast", at(2026, 10, 10, 19, 29)));
+        assert!(p.is_locked(day, "breakfast", at(2026, 10, 10, 19, 30)));
+        // 午饭 12:00 − 12h = 当天 00:00
+        assert!(!p.is_locked(day, "lunch", at(2026, 10, 10, 23, 59)));
+        assert!(p.is_locked(day, "lunch", at(2026, 10, 11, 0, 0)));
+        // 晚饭 17:30 − 12h = 当天 05:30：同一时刻三档不同，早饭已锁、晚饭还开着
+        let noon_before = at(2026, 10, 10, 20, 0);
+        assert!(p.is_locked(day, "breakfast", noon_before));
+        assert!(!p.is_locked(day, "lunch", noon_before));
+        assert!(!p.is_locked(day, "dinner", noon_before));
+    }
+
+    #[test]
+    fn lead_can_cross_more_than_one_day() {
+        let p = policy(30 * 60);
+        let day = NaiveDate::from_ymd_opt(2026, 10, 11).unwrap();
+        // 晚饭 17:30 − 30h = 前一天 11:30（跨过一个自然日）
+        assert!(!p.is_locked(day, "dinner", at(2026, 10, 10, 11, 29)));
+        assert!(p.is_locked(day, "dinner", at(2026, 10, 10, 11, 30)));
+    }
+
+    #[test]
+    fn zero_lead_locks_at_serve_time() {
+        let p = policy(0);
+        let day = NaiveDate::from_ymd_opt(2026, 10, 11).unwrap();
+        assert!(!p.is_locked(day, "lunch", at(2026, 10, 11, 11, 59)));
+        assert!(p.is_locked(day, "lunch", at(2026, 10, 11, 12, 0)));
+        assert!(!p.service_started(day, "lunch", at(2026, 10, 11, 11, 59)));
+        assert!(p.service_started(day, "lunch", at(2026, 10, 11, 12, 0)));
+    }
+
     #[test]
     fn lock_and_score_window_use_configured_times() {
-        let lock = NaiveTime::from_hms_opt(15, 4, 0).unwrap();
+        let p = policy(0);
         let meal = NaiveDate::from_ymd_opt(2026, 10, 11).unwrap();
-        assert!(!meal_is_locked(meal, lock, at(2026, 10, 10, 15, 3)));
-        assert!(meal_is_locked(meal, lock, at(2026, 10, 10, 15, 4)));
-        let after = NaiveTime::from_hms_opt(12, 30, 0).unwrap();
-        assert!(!score_window_open(meal, after, at(2026, 10, 11, 12, 29)));
-        assert!(score_window_open(meal, after, at(2026, 10, 11, 12, 30)));
-        assert!(score_window_open(meal, after, at(2026, 10, 18, 12, 29)));
-        assert!(!score_window_open(meal, after, at(2026, 10, 18, 12, 30)));
+        let after = p.serve_at("lunch");
+        assert!(!score_window_open(meal, after, at(2026, 10, 11, 11, 59)));
+        assert!(score_window_open(meal, after, at(2026, 10, 11, 12, 0)));
+        assert!(score_window_open(meal, after, at(2026, 10, 18, 11, 59)));
+        assert!(!score_window_open(meal, after, at(2026, 10, 18, 12, 0)));
     }
 
     #[test]
